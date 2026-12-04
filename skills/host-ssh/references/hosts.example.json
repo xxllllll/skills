@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "defaults": {
+    "key": "~/.ssh/id_ed25519_automation",
+    "user": "root",
+    "port": 22,
+    "connect_timeout": 10,
+    "strict_host_key_checking": "accept-new",
+    "known_hosts_file": null
+  },
+  "hosts": [
+    {
+      "name": "app",
+      "aliases": ["AppServer"],
+      "mode": "direct",
+      "host": "192.0.2.10",
+      "port": 22,
+      "user": "root",
+      "kind": "linux",
+      "arch": "amd64",
+      "docker": true,
+      "dirs": ["/opt/docker"],
+      "notes": "主应用服务器（反向代理、PostgreSQL）"
+    },
+    {
+      "name": "cloud",
+      "aliases": ["vps"],
+      "mode": "direct",
+      "host": "vps.example.com",
+      "port": 2222,
+      "user": "deploy",
+      "key": "~/.ssh/id_ed25519_vps",
+      "kind": "linux",
+      "arch": "arm64",
+      "docker": true,
+      "dirs": ["/srv/apps"],
+      "notes": "公网 ARM64 VPS"
+    },
+    {
+      "name": "internal",
+      "aliases": [],
+      "mode": "direct",
+      "host": "198.51.100.20",
+      "port": 22,
+      "user": "root",
+      "proxy_jump": "app",
+      "kind": "linux",
+      "arch": "amd64",
+      "docker": true,
+      "dirs": [],
+      "notes": "需经 app 跳板机访问的内网节点"
+    },
+    {
+      "name": "router",
+      "aliases": ["ros"],
+      "mode": "direct",
+      "host": "192.0.2.1",
+      "port": 22022,
+      "user": "admin",
+      "kind": "routeros",
+      "arch": null,
+      "docker": false,
+      "dirs": [],
+      "notes": "RouterOS 路由器，无 bash/Docker，仅接受 RouterOS CLI"
+    },
+    {
+      "name": "orb",
+      "aliases": ["OrbStack"],
+      "mode": "ssh_config",
+      "ssh_target": "orb",
+      "kind": "orbstack",
+      "arch": "arm64",
+      "docker": true,
+      "dirs": [],
+      "notes": "本机 OrbStack 容器/虚拟机，支持 <vm>@orb 语法"
+    }
+  ]
+}

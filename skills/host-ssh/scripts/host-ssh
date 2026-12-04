@@ -1,0 +1,1111 @@
+#!/usr/bin/env python3
+"""host-ssh: deterministic SSH/SCP/rsync/Docker image push CLI for personal hosts.
+
+Pure Python 3 standard library, zero external dependencies.
+Reads host definitions from a local private JSON file (default:
+~/.config/host-ssh/hosts.json) so public skill repos stay completely secret-free.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "host-ssh" / "hosts.json"
+SCRIPT_DIR = Path(__file__).resolve().parent
+EXAMPLE_CONFIG_PATH = SCRIPT_DIR.parent / "references" / "hosts.example.json"
+
+ARCH_MAP = {
+    "x86_64": "amd64",
+    "amd64": "amd64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+    "armv7l": "armv7",
+    "arm": "arm",
+}
+
+ROUTEROS_FORBIDDEN_HEADS = {
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "python",
+    "python3",
+    "node",
+    "docker",
+    "docker-compose",
+    "systemctl",
+    "journalctl",
+    "apt",
+    "apt-get",
+    "yum",
+    "dnf",
+    "apk",
+}
+
+
+class HostSSHError(Exception):
+    """Expected operational error with an exit code."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def eprint(*args: Any, **kwargs: Any) -> None:
+    print(*args, file=sys.stderr, **kwargs)
+
+
+def norm_arch(value: str | None) -> str | None:
+    if not value:
+        return None
+    low = value.strip().lower()
+    return ARCH_MAP.get(low, low)
+
+
+def expand_path(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return os.path.expanduser(os.path.expandvars(value))
+
+
+def resolve_config_path(cli_path: str | None) -> Path:
+    if cli_path:
+        return Path(expand_path(cli_path) or cli_path)
+    env_path = os.environ.get("HOST_SSH_CONFIG")
+    if env_path:
+        return Path(expand_path(env_path) or env_path)
+    return DEFAULT_CONFIG_PATH
+
+
+def load_config(config_path: Path) -> dict[str, Any]:
+    if not config_path.exists():
+        raise HostSSHError(
+            f"未找到主机配置文件: {config_path}\n"
+            f"请先运行 `host-ssh init` 生成模板并填入你的主机信息，"
+            f"或通过 --config / HOST_SSH_CONFIG 指定配置路径。"
+        )
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HostSSHError(f"配置文件 JSON 解析失败 ({config_path}): {exc}") from exc
+
+    if not isinstance(data, dict) or not isinstance(data.get("hosts"), list):
+        raise HostSSHError(f"配置文件格式无效 ({config_path}): 缺少 hosts 数组")
+
+    defaults = data.get("defaults") or {}
+    if not isinstance(defaults, dict):
+        raise HostSSHError(f"配置文件格式无效 ({config_path}): defaults 必须为对象")
+
+    normalized_hosts: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for raw in data["hosts"]:
+        if not isinstance(raw, dict) or not raw.get("name"):
+            raise HostSSHError("hosts 中存在缺少 name 字段的条目")
+        name = str(raw["name"]).strip()
+        if name.lower() in seen_names:
+            raise HostSSHError(f"hosts 中存在重复主机名: {name}")
+        seen_names.add(name.lower())
+
+        mode = str(raw.get("mode", "direct")).strip().lower()
+        if mode not in ("direct", "ssh_config"):
+            raise HostSSHError(f"主机 {name} 的 mode 无效: {mode}（仅支持 direct / ssh_config）")
+
+        kind = str(raw.get("kind", "orbstack" if mode == "ssh_config" else "linux")).strip().lower()
+        if kind not in ("linux", "routeros", "orbstack"):
+            raise HostSSHError(f"主机 {name} 的 kind 无效: {kind}（仅支持 linux / routeros / orbstack）")
+
+        entry: dict[str, Any] = {
+            "name": name,
+            "aliases": [str(a).strip() for a in (raw.get("aliases") or []) if str(a).strip()],
+            "mode": mode,
+            "kind": kind,
+            "host": str(raw.get("host", "")).strip() or None,
+            "ssh_target": str(raw.get("ssh_target", name)).strip(),
+            "user": raw.get("user", None if mode == "ssh_config" else defaults.get("user", "root")),
+            "port": int(raw.get("port", defaults.get("port", 22))) if raw.get("port") is not None or mode == "direct" else None,
+            "key": raw["key"] if "key" in raw else (None if mode == "ssh_config" else defaults.get("key")),
+            "proxy_jump": raw.get("proxy_jump"),
+            "arch": norm_arch(raw.get("arch")),
+            "docker": bool(raw["docker"]) if "docker" in raw else (kind != "routeros"),
+            "dirs": [str(d).strip() for d in (raw.get("dirs") or []) if str(d).strip()],
+            "notes": str(raw.get("notes", "")).strip(),
+            "connect_timeout": int(raw.get("connect_timeout", defaults.get("connect_timeout", 10))),
+            "strict_host_key_checking": str(
+                raw.get("strict_host_key_checking", defaults.get("strict_host_key_checking", "accept-new"))
+            ),
+            "known_hosts_file": raw.get("known_hosts_file", defaults.get("known_hosts_file")),
+        }
+
+        if mode == "direct" and not entry["host"]:
+            raise HostSSHError(f"主机 {name} 为 direct 模式，必须配置 host 字段")
+
+        normalized_hosts.append(entry)
+
+    return {"defaults": defaults, "hosts": normalized_hosts, "path": str(config_path)}
+
+
+def find_host(cfg: dict[str, Any], spec: str) -> tuple[dict[str, Any], str | None]:
+    """Resolve a host spec to (host_entry, dynamic_target_override).
+
+    Supports:
+    - exact name or alias (case-insensitive)
+    - direct IP / hostname match
+    - dynamic prefix for ssh_config hosts like `ubuntu@orb` or `root@fedora@orb`
+    """
+    raw = spec.strip()
+    low = raw.lower()
+    hosts: list[dict[str, Any]] = cfg["hosts"]
+
+    # 1. Exact name, alias, or host address match
+    for h in hosts:
+        if h["name"].lower() == low:
+            return h, None
+        if any(a.lower() == low for a in h["aliases"]):
+            return h, None
+        if h["host"] and h["host"].lower() == low:
+            return h, None
+
+    # 2. Dynamic prefix for ssh_config hosts (e.g., ubuntu@orb, root@fedora@orb)
+    if "@" in raw:
+        suffix = raw.rsplit("@", 1)[1].lower()
+        for h in hosts:
+            if h["mode"] != "ssh_config":
+                continue
+            candidates = [h["name"].lower(), h["ssh_target"].lower()] + [a.lower() for a in h["aliases"]]
+            if suffix in candidates:
+                prefix = raw.rsplit("@", 1)[0]
+                return h, f"{prefix}@{h['ssh_target']}"
+
+    available = ", ".join(h["name"] for h in hosts)
+    raise HostSSHError(
+        f"未在主机清单中找到目标: {spec}\n"
+        f"可用主机: {available}\n"
+        f"请先运行 `host-ssh list` 查看清单，不要自行猜测 IP、用户名或密钥。"
+    )
+
+
+def build_ssh_base(
+    cfg: dict[str, Any],
+    host: dict[str, Any],
+    *,
+    for_scp: bool = False,
+    target_override: str | None = None,
+    user_override: str | None = None,
+    jump_override: str | None = None,
+    connect_timeout: int | None = None,
+    _jump_chain: set[str] | None = None,
+) -> tuple[list[str], str, dict[str, str]]:
+    """Build deterministic ssh/scp argv prefix, destination target, and metadata for diagnostics."""
+    timeout = connect_timeout if connect_timeout is not None else host["connect_timeout"]
+    mode = host["mode"]
+    key_raw = host["key"]
+    key_path = expand_path(key_raw) if key_raw else None
+
+    if key_path and not Path(key_path).exists():
+        raise HostSSHError(
+            f"主机 {host['name']} 配置的私钥不存在: {key_path}\n"
+            f"请检查 {cfg['path']} 中的 key 路径，不要尝试其他无关密钥。"
+        )
+
+    cmd = ["scp" if for_scp else "ssh"]
+    if mode == "direct":
+        cmd.extend(["-F", "/dev/null"])
+
+    opts = [
+        "BatchMode=yes",
+        "IdentityAgent=none",
+        f"ConnectTimeout={timeout}",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=3",
+        "LogLevel=ERROR",
+        f"StrictHostKeyChecking={host['strict_host_key_checking']}",
+    ]
+    if host["known_hosts_file"]:
+        opts.append(f"UserKnownHostsFile={expand_path(str(host['known_hosts_file']))}")
+
+    if mode == "direct":
+        opts.extend(
+            [
+                "IdentitiesOnly=yes",
+                "PreferredAuthentications=publickey",
+            ]
+        )
+    elif key_path:
+        opts.extend(["IdentitiesOnly=yes", "PreferredAuthentications=publickey"])
+
+    for opt in opts:
+        cmd.extend(["-o", opt])
+
+    if key_path:
+        cmd.extend(["-i", key_path])
+
+    # ProxyJump via explicit ProxyCommand so jump host also obeys -F /dev/null & IdentityAgent=none
+    jump_spec = jump_override if jump_override is not None else host.get("proxy_jump")
+    if jump_spec:
+        chain = set(_jump_chain or set())
+        if host["name"] in chain:
+            raise HostSSHError(f"检测到循环跳板机配置: {host['name']}")
+        chain.add(host["name"])
+        jump_host, jump_override_target = find_host(cfg, jump_spec)
+        jump_argv, jump_target, _ = build_ssh_base(
+            cfg,
+            jump_host,
+            for_scp=False,
+            target_override=jump_override_target,
+            connect_timeout=timeout,
+            _jump_chain=chain,
+        )
+        proxy_cmd = shlex.join(jump_argv + ["-W", "%h:%p", jump_target])
+        cmd.extend(["-o", f"ProxyCommand={proxy_cmd}"])
+
+    if mode == "direct":
+        port = host["port"] or 22
+        user = user_override or host["user"] or "root"
+        cmd.extend(["-P" if for_scp else "-p", str(port)])
+        dest = f"{user}@{host['host']}"
+        display_target = f"{dest}:{port}"
+    else:
+        if target_override:
+            dest = target_override
+        elif user_override:
+            dest = f"{user_override}@{host['ssh_target']}"
+        else:
+            dest = host["ssh_target"]
+        display_target = dest
+
+    meta = {
+        "name": host["name"],
+        "mode": mode,
+        "target": display_target,
+        "key": key_path or "(ssh_config)",
+    }
+    return cmd, dest, meta
+
+
+def parse_remote_endpoint(cfg: dict[str, Any], arg: str) -> tuple[dict[str, Any], str | None, str] | None:
+    """Parse `host:path` if prefix matches a configured host; return None for local paths."""
+    if ":" not in arg:
+        return None
+    # Treat obvious local absolute/relative paths as local even if filename contains ':'
+    if arg.startswith(("/", "./", "../", "~")):
+        return None
+    prefix, remote_path = arg.split(":", 1)
+    if not prefix or not remote_path:
+        return None
+    try:
+        host, override = find_host(cfg, prefix)
+        return host, override, remote_path
+    except HostSSHError:
+        return None
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    cfg_path = resolve_config_path(args.config)
+    if cfg_path.exists() and not args.force:
+        raise HostSSHError(f"配置文件已存在: {cfg_path}（如需覆盖请显式传入 --force）")
+    if not EXAMPLE_CONFIG_PATH.exists():
+        raise HostSSHError(f"未找到配置模板: {EXAMPLE_CONFIG_PATH}")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(EXAMPLE_CONFIG_PATH, cfg_path)
+    os.chmod(cfg_path, stat.S_IRUSR | stat.S_IWUSR)
+    print(f"已生成主机配置模板: {cfg_path} (权限 0600)")
+    print("请编辑该文件填入真实主机与密钥路径，然后运行 `host-ssh test` 验证连通性。")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    cfg = load_config(resolve_config_path(args.config))
+    hosts = cfg["hosts"]
+    if args.json:
+        out = [
+            {
+                "name": h["name"],
+                "aliases": h["aliases"],
+                "mode": h["mode"],
+                "target": f"{h['user']}@{h['host']}:{h['port']}" if h["mode"] == "direct" else h["ssh_target"],
+                "kind": h["kind"],
+                "arch": h["arch"],
+                "docker": h["docker"],
+                "key": Path(h["key"]).name if h["key"] else "ssh_config",
+                "dirs": h["dirs"],
+                "notes": h["notes"],
+            }
+            for h in hosts
+        ]
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    headers = ["NAME", "ALIASES", "TARGET", "KIND", "ARCH", "KEY", "NOTES"]
+    rows: list[list[str]] = []
+    for h in hosts:
+        target = f"{h['user']}@{h['host']}:{h['port']}" if h["mode"] == "direct" else f"{h['ssh_target']} (ssh_config)"
+        key_label = Path(h["key"]).name if h["key"] else "ssh_config"
+        rows.append(
+            [
+                h["name"],
+                ",".join(h["aliases"]) or "-",
+                target,
+                h["kind"],
+                h["arch"] or "-",
+                key_label,
+                h["notes"] or "-",
+            ]
+        )
+
+    widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))]
+    widths[-1] = 0  # don't pad trailing notes column
+    fmt_row = lambda r: "  ".join(
+        r[i].ljust(widths[i]) if widths[i] else r[i] for i in range(len(headers))
+    )
+    print(fmt_row(headers))
+    print(fmt_row(["-" * len(col) for col in headers]))
+    for r in rows:
+        print(fmt_row(r))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    cfg = load_config(resolve_config_path(args.config))
+    host, override = find_host(cfg, args.host)
+    argv, dest, meta = build_ssh_base(
+        cfg, host, target_override=override, user_override=args.user, jump_override=args.jump
+    )
+    payload = {
+        **host,
+        "resolved_target": meta["target"],
+        "resolved_key": meta["key"],
+        "ssh_command": shlex.join(argv + [dest]),
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"name:      {host['name']}")
+    print(f"aliases:   {', '.join(host['aliases']) or '-'}")
+    print(f"mode:      {host['mode']}")
+    print(f"kind:      {host['kind']}")
+    print(f"target:    {meta['target']}")
+    print(f"key:       {meta['key']}")
+    print(f"arch:      {host['arch'] or '-'}")
+    print(f"docker:    {'yes' if host['docker'] else 'no'}")
+    if host.get("proxy_jump"):
+        print(f"jump:      {host['proxy_jump']}")
+    if host["dirs"]:
+        print(f"dirs:      {', '.join(host['dirs'])}")
+    if host["notes"]:
+        print(f"notes:     {host['notes']}")
+    print(f"ssh_cmd:   {payload['ssh_command']}")
+    return 0
+
+
+def cmd_print_cmd(args: argparse.Namespace) -> int:
+    cfg = load_config(resolve_config_path(args.config))
+    host, override = find_host(cfg, args.host)
+    argv, dest, _ = build_ssh_base(
+        cfg,
+        host,
+        target_override=override,
+        user_override=args.user,
+        jump_override=args.jump,
+    )
+    print(shlex.join(argv + [dest]))
+    return 0
+
+
+def _probe_single_host(cfg: dict[str, Any], host: dict[str, Any], timeout: int) -> dict[str, Any]:
+    t0 = time.monotonic()
+    try:
+        argv, dest, meta = build_ssh_base(cfg, host, connect_timeout=min(timeout, host["connect_timeout"]))
+    except HostSSHError as exc:
+        return {
+            "name": host["name"],
+            "ok": False,
+            "ms": int((time.monotonic() - t0) * 1000),
+            "target": "-",
+            "key": host["key"] or "ssh_config",
+            "remote_arch": None,
+            "configured_arch": host["arch"],
+            "arch_match": None,
+            "docker": None,
+            "error": str(exc),
+        }
+
+    if host["kind"] == "routeros":
+        probe_cmd = ":put [/system resource get architecture-name]"
+    else:
+        probe_cmd = "uname -m; command -v docker >/dev/null 2>&1 && echo DOCKER=1 || echo DOCKER=0"
+
+    full_cmd = argv + ["-n", "--", dest, probe_cmd]
+    try:
+        proc = subprocess.run(
+            full_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "name": host["name"],
+            "ok": False,
+            "ms": int((time.monotonic() - t0) * 1000),
+            "target": meta["target"],
+            "key": meta["key"],
+            "remote_arch": None,
+            "configured_arch": host["arch"],
+            "arch_match": None,
+            "docker": None,
+            "error": f"超时 ({timeout}s)",
+        }
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    if proc.returncode != 0:
+        err_text = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return {
+            "name": host["name"],
+            "ok": False,
+            "ms": elapsed_ms,
+            "target": meta["target"],
+            "key": meta["key"],
+            "remote_arch": None,
+            "configured_arch": host["arch"],
+            "arch_match": None,
+            "docker": None,
+            "error": err_text,
+        }
+
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    raw_arch = lines[0] if lines else None
+    remote_arch = norm_arch(raw_arch) if host["kind"] != "routeros" else raw_arch
+    docker_ok: bool | None = None
+    if host["kind"] != "routeros":
+        for ln in lines[1:]:
+            if ln.startswith("DOCKER="):
+                docker_ok = ln.endswith("1")
+    arch_match = None
+    if host["arch"] and remote_arch and host["kind"] != "routeros":
+        arch_match = host["arch"] == remote_arch
+
+    return {
+        "name": host["name"],
+        "ok": True,
+        "ms": elapsed_ms,
+        "target": meta["target"],
+        "key": meta["key"],
+        "remote_arch": remote_arch,
+        "configured_arch": host["arch"],
+        "arch_match": arch_match,
+        "docker": docker_ok,
+        "error": None,
+    }
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    cfg = load_config(resolve_config_path(args.config))
+    if args.hosts:
+        targets = [find_host(cfg, h)[0] for h in args.hosts]
+    else:
+        targets = cfg["hosts"]
+
+    timeout = args.timeout
+    results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(targets)))) as pool:
+        futs = [pool.submit(_probe_single_host, cfg, h, timeout) for h in targets]
+        for fut in futs:
+            results.append(fut.result())
+
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        for r in results:
+            status = "OK  " if r["ok"] else "FAIL"
+            if r["ok"]:
+                arch_info = r["remote_arch"] or "-"
+                if r["arch_match"] is False:
+                    arch_info += f" (MISMATCH: config={r['configured_arch']})"
+                docker_info = (
+                    "docker=yes" if r["docker"] is True else ("docker=no" if r["docker"] is False else "routeros")
+                )
+                print(
+                    f"[{status}] {r['name']:<12} {r['ms']:>4}ms  {r['target']:<26} arch={arch_info:<10} {docker_info}"
+                )
+            else:
+                print(
+                    f"[{status}] {r['name']:<12} {r['ms']:>4}ms  {r['target']:<26} key={r['key']}  err={r['error']}"
+                )
+
+    failed = [r for r in results if not r["ok"]]
+    if failed:
+        eprint(
+            f"[host-ssh] {len(failed)}/{len(results)} 台主机检测失败。"
+            "请检查网络、目标主机状态或 hosts.json 配置，不要轮换无关密钥重试。"
+        )
+        return 1
+    return 0
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    cfg = load_config(resolve_config_path(args.config))
+    host, override = find_host(cfg, args.host)
+
+    raw_cmd = list(args.cmd)
+    if raw_cmd and raw_cmd[0] == "--":
+        raw_cmd = raw_cmd[1:]
+
+    if not raw_cmd:
+        if args.stdin:
+            if host["kind"] == "routeros":
+                raise HostSSHError("目标为 RouterOS，不支持 --stdin bash 管道，请直接传入 RouterOS CLI 命令。")
+            remote_cmd = "bash -s"
+        else:
+            raise HostSSHError(
+                "缺少要执行的远端命令。示例:\n"
+                "  host-ssh exec nas -- 'docker ps -a'\n"
+                "  host-ssh exec nas --stdin < script.sh"
+            )
+    elif len(raw_cmd) == 1:
+        remote_cmd = raw_cmd[0]
+    else:
+        remote_cmd = shlex.join(raw_cmd)
+
+    if host["kind"] == "routeros" and not args.raw:
+        if args.cwd:
+            raise HostSSHError("目标为 RouterOS，不支持 --cwd 参数。")
+        first_tok = (remote_cmd.strip().split(None, 1)[0] if remote_cmd.strip() else "").lower()
+        if first_tok in ROUTEROS_FORBIDDEN_HEADS:
+            raise HostSSHError(
+                f"已拦截对 RouterOS 主机 {host['name']} 发送 Linux 命令 `{first_tok}`。\n"
+                "RouterOS 无 bash/Docker，请使用原生 RouterOS CLI 语法（如 `/system resource print`）。"
+            )
+
+    if args.cwd:
+        remote_cmd = f"cd {shlex.quote(args.cwd)} && {{\n{remote_cmd}\n}}"
+
+    argv, dest, meta = build_ssh_base(
+        cfg,
+        host,
+        target_override=override,
+        user_override=args.user,
+        jump_override=args.jump,
+        connect_timeout=args.connect_timeout,
+    )
+    if args.tty:
+        argv.append("-tt")
+
+    full_cmd = argv + ["--", dest, remote_cmd]
+    try:
+        proc = subprocess.run(full_cmd, timeout=args.timeout)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        eprint(f"[host-ssh] 命令执行超时 ({args.timeout}s): target={meta['target']}")
+        return 124
+
+    if rc == 255:
+        eprint(
+            f"[host-ssh] SSH 连接/认证失败 (exit 255): target={meta['target']} "
+            f"mode={meta['mode']} key={meta['key']}。"
+            "请勿扫描 ~/.ssh 轮换密钥或切回 Bitwarden Agent。"
+        )
+    return rc
+
+
+def cmd_cp(args: argparse.Namespace) -> int:
+    cfg = load_config(resolve_config_path(args.config))
+    src_remote = parse_remote_endpoint(cfg, args.src)
+    dst_remote = parse_remote_endpoint(cfg, args.dst)
+
+    if bool(src_remote) == bool(dst_remote):
+        raise HostSSHError(
+            "cp 必须恰好一端为 `host:path`、另一端为本地路径。\n"
+            "示例: host-ssh cp ./compose.yaml nas:/opt/app/ 或 host-ssh cp nas:/var/log/a.log ./"
+        )
+
+    is_upload = dst_remote is not None
+    host, override, remote_path = dst_remote if is_upload else src_remote  # type: ignore[misc]
+
+    if is_upload:
+        local_path = Path(expand_path(args.src) or args.src)
+        if not local_path.exists():
+            raise HostSSHError(f"本地路径不存在: {local_path}")
+        recursive = args.recursive or local_path.is_dir()
+    else:
+        local_path = Path(expand_path(args.dst) or args.dst)
+        recursive = args.recursive
+
+    argv, dest, meta = build_ssh_base(
+        cfg,
+        host,
+        for_scp=True,
+        target_override=override,
+        user_override=args.user,
+        jump_override=args.jump,
+    )
+    if args.legacy:
+        argv.append("-O")
+    if recursive:
+        argv.append("-r")
+
+    remote_spec = f"{dest}:{remote_path}"
+    full_cmd = argv + ([str(local_path), remote_spec] if is_upload else [remote_spec, str(local_path)])
+
+    try:
+        proc = subprocess.run(full_cmd, timeout=args.timeout)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        eprint(f"[host-ssh] scp 传输超时 ({args.timeout}s): target={meta['target']}")
+        return 124
+
+    if rc != 0:
+        eprint(f"[host-ssh] scp 失败 (exit {rc}): target={meta['target']} key={meta['key']}")
+    return rc
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    cfg = load_config(resolve_config_path(args.config))
+    src_remote = parse_remote_endpoint(cfg, args.src)
+    dst_remote = parse_remote_endpoint(cfg, args.dst)
+
+    if bool(src_remote) == bool(dst_remote):
+        raise HostSSHError(
+            "sync 必须恰好一端为 `host:path`、另一端为本地路径。\n"
+            "示例: host-ssh sync ./dist/ nas:/opt/app/dist/ [--delete] [--tar]"
+        )
+
+    is_upload = dst_remote is not None
+    host, override, remote_path = dst_remote if is_upload else src_remote  # type: ignore[misc]
+
+    if host["kind"] == "routeros":
+        raise HostSSHError(f"目标 {host['name']} 为 RouterOS，不支持 sync。")
+
+    excludes = list(args.exclude or [])
+    if not args.no_default_excludes and ".DS_Store" not in excludes:
+        excludes.append(".DS_Store")
+
+    ssh_argv, dest, meta = build_ssh_base(
+        cfg,
+        host,
+        for_scp=False,
+        target_override=override,
+        user_override=args.user,
+        jump_override=args.jump,
+    )
+
+    if args.tar:
+        if not is_upload:
+            raise HostSSHError("--tar 模式仅支持本地目录上传到远端；远端拉取请使用默认 rsync 模式。")
+        if args.delete:
+            raise HostSSHError("--tar 为覆盖解压模式，不支持 --delete（防误删远端文件）；如需删除远端多余文件请用默认 rsync 模式。")
+        local_dir = Path(expand_path(args.src) or args.src)
+        if not local_dir.is_dir():
+            raise HostSSHError(f"--tar 模式的源路径必须为存在的本地目录: {local_dir}")
+
+        tar_cmd = ["tar"]
+        for ex in excludes:
+            tar_cmd.append(f"--exclude={ex}")
+
+        env = os.environ.copy()
+        env["COPYFILE_DISABLE"] = "1"
+
+        if args.dry_run:
+            tar_list_cmd = tar_cmd + ["-cf", "-", "-C", str(local_dir), "."]
+            p1 = subprocess.Popen(tar_list_cmd, stdout=subprocess.PIPE, env=env)
+            p2 = subprocess.Popen(["tar", "-tf", "-"], stdin=p1.stdout)
+            assert p1.stdout is not None
+            p1.stdout.close()
+            rc2 = p2.wait()
+            rc1 = p1.wait()
+            eprint(f"[dry-run] tar-push -> {meta['target']}:{remote_path} (excludes={excludes})")
+            return 0 if rc1 == 0 and rc2 == 0 else (rc1 or rc2)
+
+        tar_pack_cmd = tar_cmd + ["-czf", "-", "-C", str(local_dir), "."]
+        remote_unpack = f"mkdir -p {shlex.quote(remote_path)} && tar -xzf - -C {shlex.quote(remote_path)}"
+        ssh_full = ssh_argv + [dest, remote_unpack]
+
+        t0 = time.monotonic()
+        p_tar = subprocess.Popen(tar_pack_cmd, stdout=subprocess.PIPE, env=env)
+        p_ssh = subprocess.Popen(ssh_full, stdin=p_tar.stdout)
+        assert p_tar.stdout is not None
+        p_tar.stdout.close()
+        rc_ssh = p_ssh.wait()
+        rc_tar = p_tar.wait()
+        elapsed = time.monotonic() - t0
+        if rc_tar != 0 or rc_ssh != 0:
+            eprint(
+                f"[host-ssh] tar sync 失败 (tar={rc_tar}, ssh={rc_ssh}): "
+                f"target={meta['target']} key={meta['key']}"
+            )
+            return rc_ssh or rc_tar
+        print(f"tar sync 完成: {local_dir} -> {host['name']}:{remote_path} ({elapsed:.1f}s)")
+        return 0
+
+    # Default rsync mode (macOS openrsync compatible flags only)
+    if not shutil.which("rsync"):
+        raise HostSSHError("本机未找到 rsync，可改用 `--tar` 模式或 `cp`。")
+
+    rsync_cmd = ["rsync", "-avz"]
+    if args.delete:
+        rsync_cmd.append("--delete")
+    if args.dry_run:
+        rsync_cmd.append("--dry-run")
+    for ex in excludes:
+        rsync_cmd.extend(["--exclude", ex])
+
+    rsync_cmd.extend(["-e", shlex.join(ssh_argv)])
+    remote_spec = f"{dest}:{remote_path}"
+
+    if is_upload:
+        local_src = expand_path(args.src) or args.src
+        if not Path(local_src.rstrip("/")).exists():
+            raise HostSSHError(f"本地源路径不存在: {local_src}")
+        rsync_cmd.extend([local_src, remote_spec])
+    else:
+        local_dst = expand_path(args.dst) or args.dst
+        rsync_cmd.extend([remote_spec, local_dst])
+
+    proc = subprocess.run(rsync_cmd, timeout=args.timeout)
+    if proc.returncode != 0:
+        eprint(
+            f"[host-ssh] rsync 失败 (exit {proc.returncode}): target={meta['target']} key={meta['key']}\n"
+            "如果远端未安装 rsync，可改用 `host-ssh sync --tar ...`。"
+        )
+    return proc.returncode
+
+
+def cmd_image_push(args: argparse.Namespace) -> int:
+    cfg = load_config(resolve_config_path(args.config))
+    host, override = find_host(cfg, args.host)
+
+    if not host["docker"] or host["kind"] == "routeros":
+        raise HostSSHError(f"目标主机 {host['name']} 不支持 Docker（kind={host['kind']}, docker={host['docker']}）。")
+
+    if not shutil.which("docker"):
+        raise HostSSHError("本机未找到 `docker` 命令。")
+
+    image = args.image
+    insp = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}|{{.Architecture}}|{{.Size}}", image],
+        capture_output=True,
+        text=True,
+    )
+    if insp.returncode != 0:
+        raise HostSSHError(f"本地未找到 Docker 镜像 `{image}`:\n{(insp.stderr or insp.stdout).strip()}")
+
+    parts = insp.stdout.strip().split("|")
+    if len(parts) != 3:
+        raise HostSSHError(f"无法解析镜像元信息: {insp.stdout.strip()}")
+    local_id, raw_arch, raw_size = parts
+    local_arch = norm_arch(raw_arch)
+    size_mb = int(raw_size) / (1024 * 1024)
+
+    # Architecture guardrail
+    host_arch = host["arch"]
+    if not args.no_check_arch and host_arch and local_arch and local_arch != host_arch:
+        raise HostSSHError(
+            f"镜像架构不匹配: 本地镜像 `{image}` 为 {local_arch}，目标主机 `{host['name']}` 为 {host_arch}。\n"
+            f"建议跨平台重建:\n"
+            f"  docker buildx build --platform linux/{host_arch} -t {image} --load .\n"
+            f"如确需强制推送，请加 `--no-check-arch`。"
+        )
+
+    compress = args.compress
+    if compress == "zstd" and not shutil.which("zstd"):
+        raise HostSSHError("本机未找到 `zstd`，请改用 `--compress gzip` 或 `--compress none`。")
+    if compress == "gzip" and not shutil.which("gzip"):
+        raise HostSSHError("本机未找到 `gzip`，请改用 `--compress none`。")
+
+    ssh_argv, dest, meta = build_ssh_base(
+        cfg,
+        host,
+        for_scp=False,
+        target_override=override,
+        user_override=args.user,
+        jump_override=args.jump,
+    )
+    remote_docker = args.remote_docker
+
+    # Optional remote rollback tag before overwriting
+    if args.backup_tag:
+        backup_cmd = (
+            f"{shlex.quote(remote_docker)} image inspect {shlex.quote(image)} >/dev/null 2>&1 "
+            f"&& {shlex.quote(remote_docker)} tag {shlex.quote(image)} {shlex.quote(args.backup_tag)} "
+            f"&& echo BACKUP_TAGGED || echo BACKUP_SKIPPED"
+        )
+        bk = subprocess.run(ssh_argv + ["-n", dest, backup_cmd], capture_output=True, text=True)
+        if bk.returncode != 0:
+            raise HostSSHError(
+                f"远端打回滚 tag 失败 (exit {bk.returncode}): {(bk.stderr or bk.stdout).strip()}"
+            )
+        if "BACKUP_TAGGED" in bk.stdout:
+            print(f"已在远端备份旧镜像: {image} -> {args.backup_tag}")
+        else:
+            print(f"远端尚无旧镜像 {image}，跳过回滚 tag")
+
+    q_docker = shlex.quote(remote_docker)
+    q_img = shlex.quote(image)
+    if compress == "gzip":
+        comp_argv = ["gzip", "-1"]
+        remote_load = f"gunzip | {q_docker} load"
+    elif compress == "zstd":
+        comp_argv = ["zstd", "-T0", "-1", "-q"]
+        remote_load = f"zstd -d -q | {q_docker} load"
+    else:
+        comp_argv = None
+        remote_load = f"{q_docker} load"
+
+    remote_script = (
+        f"set -e; {remote_load}; "
+        f"printf 'HOST_SSH_REMOTE_ID=%s\\n' \"$({q_docker} image inspect --format '{{{{.Id}}}}' {q_img})\""
+    )
+
+    print(
+        f"推送镜像: {image} ({size_mb:.1f} MiB, arch={local_arch or '?'}) "
+        f"-> {host['name']} ({meta['target']}) [compress={compress}]"
+    )
+    t0 = time.monotonic()
+
+    p_save = subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert p_save.stdout is not None
+
+    p_comp: subprocess.Popen[bytes] | None = None
+    ssh_stdin = p_save.stdout
+    if comp_argv is not None:
+        p_comp = subprocess.Popen(comp_argv, stdin=p_save.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p_save.stdout.close()
+        assert p_comp.stdout is not None
+        ssh_stdin = p_comp.stdout
+
+    p_ssh = subprocess.Popen(
+        ssh_argv + [dest, remote_script],
+        stdin=ssh_stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    ssh_stdin.close()
+
+    ssh_out, ssh_err = p_ssh.communicate()
+    comp_err = b""
+    rc_comp = 0
+    if p_comp is not None:
+        _, comp_err = p_comp.communicate()
+        rc_comp = p_comp.returncode
+    _, save_err = p_save.communicate()
+    rc_save = p_save.returncode
+    rc_ssh = p_ssh.returncode
+    elapsed = time.monotonic() - t0
+
+    if rc_save != 0 or rc_comp != 0 or rc_ssh != 0:
+        if save_err:
+            eprint(f"[docker save stderr] {save_err.decode(errors='replace').strip()}")
+        if comp_err:
+            eprint(f"[{compress} stderr] {comp_err.decode(errors='replace').strip()}")
+        if ssh_err:
+            eprint(f"[remote stderr] {ssh_err.strip()}")
+        if ssh_out:
+            eprint(f"[remote stdout] {ssh_out.strip()}")
+        raise HostSSHError(
+            f"镜像推送失败 (save={rc_save}, comp={rc_comp}, ssh={rc_ssh}, {elapsed:.1f}s): "
+            f"target={meta['target']} key={meta['key']}",
+            exit_code=rc_ssh or rc_comp or rc_save or 1,
+        )
+
+    remote_id = None
+    for line in ssh_out.splitlines():
+        if line.startswith("HOST_SSH_REMOTE_ID="):
+            remote_id = line.split("=", 1)[1].strip()
+        elif line.strip():
+            print(line)
+
+    if remote_id != local_id:
+        raise HostSSHError(
+            f"远端加载后的 Image ID 与本地不一致！\n"
+            f"  local:  {local_id}\n"
+            f"  remote: {remote_id or '(empty)'}",
+            exit_code=1,
+        )
+
+    print(f"推送并核验完成 ({elapsed:.1f}s): ID={remote_id}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="host-ssh",
+        description="基于本地私有主机清单与专有密钥的确定性 SSH/SCP/rsync/Docker 推送 CLI。",
+    )
+    parser.add_argument("--config", help="主机清单 JSON 路径（默认读取 $HOST_SSH_CONFIG 或 ~/.config/host-ssh/hosts.json）")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_init = sub.add_parser("init", help="在默认路径生成脱敏主机配置模板（不会覆盖已有文件）")
+    p_init.add_argument("--force", action="store_true", help="强制覆盖已有配置文件")
+    p_init.set_defaults(func=cmd_init)
+
+    p_list = sub.add_parser("list", aliases=["ls"], help="列出清单中的全部主机、别名、类型与架构")
+    p_list.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_list.set_defaults(func=cmd_list)
+
+    p_show = sub.add_parser("show", help="查看单台主机详情、常用目录与实际 SSH 命令预览")
+    p_show.add_argument("host", help="主机名、别名、IP 或 <vm>@orb")
+    p_show.add_argument("--user", help="临时覆盖登录用户")
+    p_show.add_argument("--jump", help="临时指定跳板机名")
+    p_show.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_show.set_defaults(func=cmd_show)
+
+    p_cmd = sub.add_parser("cmd", help="输出带完整确定性参数的原生 ssh 命令")
+    p_cmd.add_argument("host", help="主机名、别名、IP 或 <vm>@orb")
+    p_cmd.add_argument("--user", help="临时覆盖登录用户")
+    p_cmd.add_argument("--jump", help="临时指定跳板机名")
+    p_cmd.set_defaults(func=cmd_print_cmd)
+
+    p_test = sub.add_parser("test", help="并发检测单台或全部主机的连通性、远端架构与 Docker 可用性")
+    p_test.add_argument("hosts", nargs="*", help="待检测主机列表（留空检测全部）")
+    p_test.add_argument("--timeout", type=int, default=12, help="单机探测总超时秒数（默认 12）")
+    p_test.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_test.set_defaults(func=cmd_test)
+
+    p_exec = sub.add_parser("exec", help="在远端执行命令（自动无缝透传 stdin，支持 heredoc 与管道）")
+    p_exec.add_argument("host", help="主机名、别名、IP 或 <vm>@orb")
+    p_exec.add_argument("--cwd", help="执行前先切换到指定远端目录（仅 Linux/OrbStack）")
+    p_exec.add_argument("-s", "--stdin", action="store_true", help="未提供命令参数时默认用 `bash -s` 执行标准输入脚本")
+    p_exec.add_argument("--timeout", type=int, default=None, help="命令整体超时秒数（默认不限）")
+    p_exec.add_argument("--connect-timeout", type=int, default=None, help="覆盖连接超时秒数")
+    p_exec.add_argument("--user", help="临时覆盖登录用户")
+    p_exec.add_argument("--jump", help="临时指定跳板机名")
+    p_exec.add_argument("--tty", action="store_true", help="分配伪终端（-tt）")
+    p_exec.add_argument("--raw", action="store_true", help="跳过 RouterOS 命令防呆拦截")
+    p_exec.add_argument("cmd", nargs="*", help="要执行的命令（建议前面加 -- 分隔）")
+    p_exec.set_defaults(func=cmd_exec)
+
+    p_cp = sub.add_parser("cp", help="基于确定性密钥参数执行 scp 文件上传或下载")
+    p_cp.add_argument("src", help="源路径（本地路径或 host:path）")
+    p_cp.add_argument("dst", help="目标路径（host:path 或本地路径）")
+    p_cp.add_argument("-r", "--recursive", action="store_true", help="递归拷贝目录（上传本地目录时自动启用）")
+    p_cp.add_argument("--legacy", action="store_true", help="启用 scp -O 兼容模式（远端无 sftp-server 时使用）")
+    p_cp.add_argument("--timeout", type=int, default=None, help="整体超时秒数")
+    p_cp.add_argument("--user", help="临时覆盖登录用户")
+    p_cp.add_argument("--jump", help="临时指定跳板机名")
+    p_cp.set_defaults(func=cmd_cp)
+
+    p_sync = sub.add_parser("sync", help="同步目录（默认 rsync 增量同步；--tar 流式打包上传，免远端装 rsync）")
+    p_sync.add_argument("src", help="源路径（本地路径或 host:path）")
+    p_sync.add_argument("dst", help="目标路径（host:path 或本地路径）")
+    p_sync.add_argument("--tar", action="store_true", help="使用 COPYFILE_DISABLE=1 tar -czf - | ssh tar -xzf - 流式上传目录")
+    p_sync.add_argument("--delete", action="store_true", help="删除目标端多余文件（仅 rsync 模式）")
+    p_sync.add_argument("--exclude", action="append", default=[], help="排除模式（可重复传多次）")
+    p_sync.add_argument("--no-default-excludes", action="store_true", help="不自动排除 .DS_Store")
+    p_sync.add_argument("--dry-run", action="store_true", help="仅预览将同步的文件，不实际传输")
+    p_sync.add_argument("--timeout", type=int, default=None, help="整体超时秒数")
+    p_sync.add_argument("--user", help="临时覆盖登录用户")
+    p_sync.add_argument("--jump", help="临时指定跳板机名")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_push = sub.add_parser("image-push", aliases=["push-image"], help="流式推送本地 Docker 镜像到远端并核验 Image ID")
+    p_push.add_argument("host", help="目标主机名、别名、IP 或 <vm>@orb")
+    p_push.add_argument("image", help="本地镜像名[:tag]，如 myapp:latest")
+    p_push.add_argument(
+        "--compress",
+        choices=("gzip", "zstd", "none"),
+        default="gzip",
+        help="传输压缩算法（默认 gzip -1；高速可选 zstd；内网零 CPU 开销可选 none）",
+    )
+    p_push.add_argument("--backup-tag", help="推送前在远端为同名旧镜像打回滚 tag（如 myapp:prev）")
+    p_push.add_argument("--no-check-arch", action="store_true", help="跳过本地镜像与目标主机 CPU 架构一致性检查")
+    p_push.add_argument("--remote-docker", default="docker", help="远端 docker 可执行文件名（默认 docker）")
+    p_push.add_argument("--user", help="临时覆盖登录用户")
+    p_push.add_argument("--jump", help="临时指定跳板机名")
+    p_push.set_defaults(func=cmd_image_push)
+
+    return parser
+
+
+def _normalize_exec_argv(argv: list[str]) -> list[str]:
+    """Allow exec options both before and after <host>, and auto-delimit remote cmd flags."""
+    # Locate subcommand index (skip top-level --config)
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--config":
+            i += 2
+            continue
+        if tok.startswith("--config="):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return argv
+        break
+
+    if i >= len(argv) or argv[i] != "exec":
+        return argv
+
+    value_opts = {"--cwd", "--timeout", "--connect-timeout", "--user", "--jump"}
+    flag_opts = {"-s", "--stdin", "--tty", "--raw"}
+
+    prefix = argv[: i + 1]
+    rest = argv[i + 1 :]
+    out = list(prefix)
+    seen_host = False
+    j = 0
+    while j < len(rest):
+        tok = rest[j]
+        if tok == "--":
+            out.extend(rest[j:])
+            return out
+        if tok in ("-h", "--help") and not seen_host:
+            return argv
+        if tok in value_opts:
+            if j + 1 < len(rest):
+                out.extend([tok, rest[j + 1]])
+                j += 2
+                continue
+            out.append(tok)
+            j += 1
+            continue
+        if any(tok.startswith(opt + "=") for opt in value_opts):
+            out.append(tok)
+            j += 1
+            continue
+        if tok in flag_opts:
+            out.append(tok)
+            j += 1
+            continue
+        if not seen_host:
+            if tok.startswith("-"):
+                return argv  # let argparse report unknown option before host
+            seen_host = True
+            out.append(tok)
+            j += 1
+            continue
+        # After host, anything else starts the remote command
+        out.append("--")
+        out.extend(rest[j:])
+        return out
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    args = parser.parse_args(_normalize_exec_argv(raw_argv))
+    try:
+        return int(args.func(args))
+    except HostSSHError as exc:
+        eprint(f"[host-ssh] 错误: {exc}")
+        return exc.exit_code
+    except KeyboardInterrupt:
+        eprint("\n[host-ssh] 已中断")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
