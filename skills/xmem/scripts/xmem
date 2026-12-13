@@ -1258,6 +1258,7 @@ def resolve_target(
     all_projects: bool = False,
     project_id: Optional[str] = None,
     include_archived: bool = True,
+    allow_title_match: bool = True,
 ) -> tuple[str, Optional[dict[str, Any]]]:
     """Resolve target (None/current/self, list index, UUID/prefix, or title keyword) -> (cid, meta)."""
     if not target or target.lower() in ("current", "self", "."):
@@ -1268,10 +1269,14 @@ def resolve_target(
             )
         return cid, client.get_conversation(cid)
 
-    # Full UUID direct check
+    # Full UUID direct check (must exist in ConversationService or local brain/)
     if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", target):
         cid = target.lower()
-        return cid, client.get_conversation(cid)
+        meta = client.get_conversation(cid)
+        compact_path, full_path = client.transcript_paths(cid)
+        if meta is not None or compact_path.is_file() or full_path.is_file():
+            return cid, meta
+        raise FileNotFoundError(f"Antigravity conversation not found: '{target}'")
 
     convs, _ = client.list_conversations(
         all_projects=all_projects,
@@ -1311,6 +1316,9 @@ def resolve_target(
         if len(local_matches) == 1:
             cid = local_matches[0]
             return cid, client.get_conversation(cid)
+
+    if not allow_title_match:
+        raise ValueError(f"Conversation ID not found for target: '{target}'")
 
     # Title / summary substring match (case-insensitive)
     title_matches = [
@@ -1782,30 +1790,85 @@ def _opts_from_args(args: argparse.Namespace) -> DigestOptions:
     )
 
 
+def _emit_cross_doc(doc: dict[str, Any], args: argparse.Namespace) -> int:
+    want_json = bool(args.json or args.format == "json")
+    out_chars = int(doc["output_chars"])
+    raw_bytes = int(doc.get("raw_bytes") or out_chars)
+    if want_json:
+        payload = {k: doc[k] for k in ("source", "id", "project", "title", "path", "raw_bytes", "output_chars", "content") if k in doc}
+        payload["est_tokens"] = estimate_tokens(out_chars)
+        out_text = json.dumps(payload, ensure_ascii=False, indent=2)
+    else:
+        out_text = doc["xml"]
+
+    if args.output:
+        Path(args.output).write_text(out_text, encoding="utf-8")
+        print(
+            f"Wrote cross-agent digest ({out_chars:,d} chars, ~{estimate_tokens(out_chars):,d} tokens) to {args.output}",
+            file=sys.stderr,
+        )
+    else:
+        sys.stdout.write(out_text)
+
+    if args.copy:
+        _copy_to_clipboard(out_text)
+        print("Copied digest to macOS clipboard (pbcopy).", file=sys.stderr)
+
+    if args.stats:
+        ratio = (1.0 - out_chars / max(raw_bytes, 1)) * 100.0
+        print(
+            f"[stats] id={str(doc['id'])[:8]} mode=cross:{doc['source']} raw={_human_size(raw_bytes)} -> "
+            f"out={out_chars:,d} chars (~{estimate_tokens(out_chars):,d} tok, reduced {ratio:.1f}%)",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
     tgt = (args.target or "current").strip()
-    if any(tgt.startswith(pfx) for pfx in ("codex:", "pi:", "claude:", "memory:", "adr:")):
-        rc = xmem_cross.read_cross(tgt, max_chars=args.max_chars or 40_000, no_tools=args.no_tools, as_json=bool(args.json or args.format == "json"))
-        if rc is not None:
-            return rc
+    cross_max = args.max_chars if args.max_chars > 0 else 40_000
+    if any(tgt.startswith(pfx) for pfx in ("agy:", "codex:", "pi:", "claude:", "memory:", "adr:")):
+        doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools)
+        if doc is not None:
+            return _emit_cross_doc(doc, args)
         raise ValueError(f"Target '{tgt}' not found in cross-agent index.")
 
     proj_id = resolve_project_id(client, args.project, all_projects=args.all_projects)
-    try:
-        cid, meta = resolve_target(
-            client,
-            args.target,
-            all_projects=args.all_projects,
-            project_id=proj_id,
-            include_archived=True,
-        )
-    except (ValueError, FileNotFoundError, RuntimeError):
-        rc = xmem_cross.read_cross(tgt, max_chars=args.max_chars or 40_000, no_tools=args.no_tools, as_json=bool(args.json or args.format == "json"))
-        if rc is not None:
-            return rc
-        raise
     opts = _opts_from_args(args)
-    res = build_digest(client, cid, meta, opts)
+    looks_hex_id = bool(re.fullmatch(r"[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]+)*", tgt))
+
+    res = None
+    if looks_hex_id:
+        try:
+            cid, meta = resolve_target(
+                client,
+                tgt,
+                all_projects=args.all_projects,
+                project_id=proj_id,
+                include_archived=True,
+                allow_title_match=False,
+            )
+            res = build_digest(client, cid, meta, opts)
+        except (ValueError, FileNotFoundError, RuntimeError):
+            doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools, id_only=True)
+            if doc is not None:
+                return _emit_cross_doc(doc, args)
+
+    if res is None:
+        try:
+            cid, meta = resolve_target(
+                client,
+                args.target,
+                all_projects=args.all_projects,
+                project_id=proj_id,
+                include_archived=True,
+            )
+            res = build_digest(client, cid, meta, opts)
+        except (ValueError, FileNotFoundError, RuntimeError):
+            doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools)
+            if doc is not None:
+                return _emit_cross_doc(doc, args)
+            raise
     want_json = bool(args.json or args.format == "json")
 
     if want_json:

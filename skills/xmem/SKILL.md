@@ -5,14 +5,14 @@ description: '跨端记忆、ADR 与历史对话毫秒级检索、摘要提取�
 
 # xmem：跨四端统一记忆与对话上下文引擎
 
-零依赖脚本 `scripts/xmem`（纯 Python 3 标准库 + 内置 SQLite FTS5 `trigram` 索引，已软链至全局 `~/.local/bin/xmem`）统一打通 **提炼记忆库**（Codex `MEMORY.md`、Pi `hermes-memory`、共享 `MEMO.md`）、**项目文档/ADR**（`/Volumes/Other/Code/*/AGENTS.md` 与 `docs/`）以及 **四端全部历史会话**（Antigravity、Codex、Pi、Claude），并完整提供 Antigravity 长对话清洗与 `handoff` 换新会话接力。
+零依赖脚本 `scripts/xmem`（纯 Python 3 标准库 + 内置 SQLite FTS5 `trigram` 索引，已软链至全局 `~/.local/bin/xmem`）统一打通 **提炼记忆库**（Codex `MEMORY.md`、Pi `hermes-memory`、共享 `MEMO.md`）、**项目文档/ADR**（`/Volumes/Other/Code/*/AGENTS.md` 与 `docs/`）以及 **四端会话索引**（Antigravity 桌面及 CLI、Codex、Pi、Claude，长会话截取首尾），并完整提供 Antigravity 长对话清洗与 `handoff` 换新会话接力。
 
 ## 按场景选命令
 
 | 场景 | 命令 | 说明 |
 | --- | --- | --- |
-| 跨端毫秒检索 | `xmem search "<关键词>" [--source all] [--project 仓名]` | `<25ms` 搜遍四端记忆、ADR 与历史会话（记忆/ADR 自动置顶） |
-| 读任意端会话/记忆 | `xmem read [target]` | 支持 `current`、任意端 UUID 前缀、或 `codex:<id>` / `pi:<id>` / `claude:<id>` |
+| 跨端毫秒检索 | `xmem search "<关键词>" [--source all] [--project 仓名]` | 优先展示记忆和 ADR。索引自动增量同步，20 秒内复用上次索引 |
+| 读任意端会话/记忆 | `xmem read [target]` | 支持 `current`、任意端 UUID 前缀、`agy:<id>`、 `codex:<id>` / `pi:<id>` / `claude:<id>` |
 | 固化新踩坑/结论 | `xmem memo add [--project 仓名] [--tag pitfall] "<标题>" "<结论>"` | 将探索成功后的确定性结论写入跨端共享记忆并即时入索引 |
 | 查看共享备忘 | `xmem memo list [-n 20]` | 列出已固化的跨项目运维/踩坑锚点 |
 | 索引统计与重建 | `xmem index [--rebuild]` | 增量同步或重建 `~/.cache/xmem/fts.sqlite` 并输出各端文档计数 |
