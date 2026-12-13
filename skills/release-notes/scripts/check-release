@@ -29,8 +29,9 @@ RAW_COMMIT_PREFIX_RE = re.compile(
 # 匹配括号或反引号中的 7–40 位 commit SHA（需同时含数字与十六进制字母，或处于 `([0-9a-f]{7,12})` 模式）
 PAREN_SHA_RE = re.compile(r"\(\s*`?(?P<sha>[0-9a-f]{7,40})`?\s*\)")
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
+HTML_SAFE_TAG_RE = re.compile(r"</?(?:details|summary|br|sub|sup|kbd|mark)\b[^>]*>", re.I)
 PLACEHOLDER_RE = re.compile(
-    r"(?:\b(?:TODO|TBD|FIXME|XXX)\b|<(?:[\u4e00-\u9fff]{1,8}|version|tag|module|scope|desc|summary|repo)>)",
+    r"(?:\b(?:TODO|TBD|FIXME|XXX)\b|<(?:[\u4e00-\u9fff]{1,8}|version|tag|module|scope|desc|repo)>)",
     re.I,
 )
 INTERNAL_JARGON_RE = re.compile(
@@ -41,6 +42,7 @@ BREAKING_MENTION_RE = re.compile(
     r"(?:破坏性|不兼容|拒绝启动|不再支持|不再提供|迁移脚本|\bBREAKING\s+CHANGE\b|breaking\s+change)",
     re.I,
 )
+COMPAT_FIX_RE = re.compile(r"(?:修复|解决|避免|处理|改善)[^。；;\n]{0,18}不兼容")
 CALLOUT_RE = re.compile(
     r"^\s*>\s*(?:⚠️|⚠|\[!WARNING\]|\[!CAUTION\]|\*\*(?:升级提示|注意|破坏性|Upgrade Note|Breaking))",
     re.M | re.I,
@@ -95,14 +97,14 @@ def is_likely_sha(token: str) -> bool:
     return has_digit and has_hex_alpha
 
 
-def primary_body_slice(cleaned: str) -> tuple[str, str | None]:
-    """若存在独立 `---` 分隔线（双语写法），拆出主语段与后半段。"""
+def primary_body_slice(cleaned: str, *, bilingual: bool = False) -> tuple[str, str | None]:
+    """仅在显式 --bilingual 或 `---` 右侧确系英文分组标题时拆出双语段，防单语分割线截断质检。"""
     lines = cleaned.splitlines()
     for idx, line in enumerate(lines):
         if HR_RE.match(line):
             left = "\n".join(lines[:idx]).strip()
             right = "\n".join(lines[idx + 1 :]).strip()
-            if left and right:
+            if left and right and (bilingual or EN_SECTION_RE.search(right)):
                 return left, right
     return cleaned, None
 
@@ -149,7 +151,7 @@ def inspect_release(text: str, *, name: str = "<stdin>", bilingual: bool = False
                     raw_sha_lines.append(lineno)
                     break
 
-        no_inline = INLINE_CODE_RE.sub("", line)
+        no_inline = HTML_SAFE_TAG_RE.sub("", INLINE_CODE_RE.sub("", line))
         if PLACEHOLDER_RE.search(no_inline):
             placeholder_lines.append(lineno)
 
@@ -197,7 +199,7 @@ def inspect_release(text: str, *, name: str = "<stdin>", bilingual: bool = False
         })
 
     # 4. 划分主语段（兼容中英双语，避免条数重复计算）
-    primary, secondary = primary_body_slice(cleaned)
+    primary, secondary = primary_body_slice(cleaned, bilingual=bilingual)
     if bilingual:
         if secondary is None:
             errors.append({
@@ -293,7 +295,8 @@ def inspect_release(text: str, *, name: str = "<stdin>", bilingual: bool = False
             "message": f"正文疑似泄露内部工程术语（{samples}），建议改写为用户语言或删除",
         })
 
-    if BREAKING_MENTION_RE.search(primary) and not CALLOUT_RE.search(primary):
+    primary_without_compat_fixes = COMPAT_FIX_RE.sub("", primary)
+    if BREAKING_MENTION_RE.search(primary_without_compat_fixes) and not CALLOUT_RE.search(primary):
         warnings.append({
             "code": "breaking_without_callout",
             "message": "正文提及破坏性变更或迁移，但缺少置顶的 `> ⚠️ **升级提示**` 引用块",

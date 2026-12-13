@@ -31,6 +31,7 @@ TICKET_REF_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9]*-\d+)\]")
 REFS_TRAILER_RE = re.compile(r"^Refs:\s*(.+)$", re.M | re.I)
 SECURITY_RE = re.compile(r"\b(CVE-\d{4}-\d+|RUSTSEC-\d{4}-\d+|GHSA-[0-9a-z-]+)\b", re.I)
 RELEASE_COMMIT_RE = re.compile(r"^(?:chore\(release\):|release\s+v?\d|bump\s+version\b)", re.I)
+REVERT_SHA_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})\b", re.I)
 BOT_AUTHOR_RE = re.compile(r"\[bot\]$|^github-actions$|^dependabot$|^renovate$", re.I)
 
 SILENT_SCOPES = frozenset({
@@ -39,7 +40,7 @@ SILENT_SCOPES = frozenset({
     "bench", "journal", "auto", "validate", "main", "repo",
 })
 VISIBLE_TYPES = {"feat": "feat", "feature": "feat", "fix": "fix", "perf": "perf"}
-INTERNAL_TYPES = frozenset({"chore", "ci", "test", "docs", "style", "refactor", "build", "revert"})
+INTERNAL_TYPES = frozenset({"chore", "ci", "test", "docs", "style", "refactor", "build"})
 
 
 def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -181,6 +182,9 @@ def classify_commit(commit: dict) -> tuple[str, str]:
     if kind == "security" or scope == "security" or SECURITY_RE.search(f"{subject}\n{body}"):
         return "security", "安全漏洞/安全修复关键词"
 
+    if kind == "revert" or subject.lower().startswith('revert "'):
+        return "uncategorized", "跨版本回滚提交，请确认是否撤回了已发布的用户可见行为"
+
     if not m:
         return "uncategorized", "非 Conventional 格式，需人工判断是否对用户可见"
 
@@ -256,6 +260,7 @@ def collect_repo_changes(
     visible_scopes: set[str] = set()
     total_commits = 0
 
+    parsed_entries: list[dict] = []
     for raw in res.stdout.split("\x1e"):
         raw = raw.strip("\n\r")
         if not raw:
@@ -273,7 +278,7 @@ def collect_repo_changes(
         desc = m["desc"].strip() if m else subject.strip()
         breaking_match = BREAKING_FOOTER_RE.search(body)
 
-        entry = {
+        parsed_entries.append({
             "sha": sha,
             "short_sha": short_sha,
             "date": date,
@@ -287,8 +292,23 @@ def collect_repo_changes(
             "breaking_note": breaking_match.group(1).strip() if breaking_match else "",
             "refs": extract_refs(subject, body),
             "stats": numstats.get(sha, {"files": 0, "insertions": 0, "deletions": 0}),
-        }
+        })
 
+    in_range_shas = [e["sha"] for e in parsed_entries]
+    canceled_shas: set[str] = set()
+    for entry in parsed_entries:
+        if entry["type"] == "revert" or entry["subject"].lower().startswith('revert "'):
+            for r_sha in REVERT_SHA_RE.findall(entry["body"]):
+                matched = [s for s in in_range_shas if s.startswith(r_sha.lower())]
+                if matched:
+                    canceled_shas.add(entry["sha"])
+                    canceled_shas.update(matched)
+
+    for entry in parsed_entries:
+        if entry["sha"] in canceled_shas:
+            entry["filter_reason"] = "同发版区间内已回滚抵消"
+            buckets["filtered"].append(entry)
+            continue
         bucket, reason = classify_commit(entry)
         entry["filter_reason"] = reason
         if bucket == "release":
@@ -297,9 +317,9 @@ def collect_repo_changes(
 
         buckets[bucket].append(entry)
         if bucket != "filtered":
-            if scope:
-                visible_scopes.add(scope)
-            if not BOT_AUTHOR_RE.search(author):
+            if entry["scope"]:
+                visible_scopes.add(entry["scope"])
+            if not BOT_AUTHOR_RE.search(entry["author"]):
                 key = email.lower() or author.lower()
                 authors_seen.setdefault(key, author)
 

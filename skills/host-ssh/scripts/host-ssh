@@ -36,25 +36,6 @@ ARCH_MAP = {
     "arm": "arm",
 }
 
-ROUTEROS_FORBIDDEN_HEADS = {
-    "bash",
-    "sh",
-    "zsh",
-    "dash",
-    "python",
-    "python3",
-    "node",
-    "docker",
-    "docker-compose",
-    "systemctl",
-    "journalctl",
-    "apt",
-    "apt-get",
-    "yum",
-    "dnf",
-    "apk",
-}
-
 
 class HostSSHError(Exception):
     """Expected operational error with an exit code."""
@@ -622,15 +603,8 @@ def cmd_exec(args: argparse.Namespace) -> int:
     else:
         remote_cmd = shlex.join(raw_cmd)
 
-    if host["kind"] == "routeros" and not args.raw:
-        if args.cwd:
-            raise HostSSHError("目标为 RouterOS，不支持 --cwd 参数。")
-        first_tok = (remote_cmd.strip().split(None, 1)[0] if remote_cmd.strip() else "").lower()
-        if first_tok in ROUTEROS_FORBIDDEN_HEADS:
-            raise HostSSHError(
-                f"已拦截对 RouterOS 主机 {host['name']} 发送 Linux 命令 `{first_tok}`。\n"
-                "RouterOS 无 bash/Docker，请使用原生 RouterOS CLI 语法（如 `/system resource print`）。"
-            )
+    if host["kind"] == "routeros" and args.cwd:
+        raise HostSSHError("目标为 RouterOS，不支持 --cwd 参数。")
 
     if args.cwd:
         remote_cmd = f"cd {shlex.quote(args.cwd)} && {{\n{remote_cmd}\n}}"
@@ -660,6 +634,8 @@ def cmd_exec(args: argparse.Namespace) -> int:
             f"mode={meta['mode']} key={meta['key']}。"
             "请勿扫描 ~/.ssh 轮换密钥或切回 Bitwarden Agent。"
         )
+    elif rc != 0 and host["kind"] == "routeros":
+        eprint("[host-ssh] 提示: 目标为 RouterOS（无 POSIX shell/Docker），请确认命令为原生 RouterOS CLI 语法。")
     return rc
 
 
@@ -1086,7 +1062,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--user", help="临时覆盖登录用户")
     p_exec.add_argument("--jump", help="临时指定跳板机名")
     p_exec.add_argument("--tty", action="store_true", help="分配伪终端（-tt）")
-    p_exec.add_argument("--raw", action="store_true", help="跳过 RouterOS 命令防呆拦截")
     p_exec.add_argument("cmd", nargs="*", help="要执行的命令（建议前面加 -- 分隔）")
     p_exec.set_defaults(func=cmd_exec)
 
@@ -1146,12 +1121,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _extract_tunnel_local_port(spec: str) -> str:
+    s = spec.strip()
+    if not s:
+        return ""
+    if s.startswith("["):
+        end_b = s.find("]:")
+        if end_b > 0:
+            rest = s[end_b + 2 :].split(":")
+            return rest[0] if rest and rest[0].isdigit() else ""
+    parts = s.split(":")
+    if len(parts) == 3 and parts[0].isdigit():
+        return parts[0]
+    if len(parts) == 4 and parts[1].isdigit():
+        return parts[1]
+    return ""
+
+
 def _list_ssh_tunnels() -> list[dict[str, str]]:
     proc = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True)
     items: list[dict[str, str]] = []
+    opts_with_arg = {"-L", "-R", "-D", "-o", "-i", "-p", "-F", "-J", "-W", "-b", "-c", "-E", "-l", "-m", "-O", "-S"}
     for line in proc.stdout.splitlines():
         s = line.strip()
-        if not s or "ssh " not in s or " -L " not in s:
+        if not s or "ssh " not in s or "-L" not in s:
             continue
         parts = s.split(None, 1)
         if len(parts) < 2:
@@ -1159,14 +1152,30 @@ def _list_ssh_tunnels() -> list[dict[str, str]]:
         pid, cmdline = parts[0], parts[1]
         if not (cmdline.startswith("ssh ") or "/ssh " in cmdline):
             continue
-        toks = shlex.split(cmdline)
+        try:
+            toks = shlex.split(cmdline)
+        except ValueError:
+            continue
         spec = ""
-        for idx, t in enumerate(toks):
+        has_no_cmd = False
+        idx = 1
+        while idx < len(toks):
+            t = toks[idx]
             if t == "-L" and idx + 1 < len(toks):
                 spec = toks[idx + 1]
-                break
+                idx += 2
+                continue
+            if t in opts_with_arg:
+                idx += 2
+                continue
+            if t == "-N" or (t.startswith("-") and not t.startswith("--") and "N" in t[1:]):
+                has_no_cmd = True
+            idx += 1
+        if not spec or not has_no_cmd:
+            continue
+        lport = _extract_tunnel_local_port(spec)
         dest = toks[-1] if toks else ""
-        items.append({"pid": pid, "spec": spec, "dest": dest, "cmd": cmdline})
+        items.append({"pid": pid, "spec": spec, "local_port": lport, "dest": dest, "cmd": cmdline})
     return items
 
 
@@ -1187,7 +1196,7 @@ def cmd_tunnel(args: argparse.Namespace) -> int:
             raise HostSSHError("请指定要停止的本地端口（如 `host-ssh tunnel stop 6080`）或传入 `--all`。")
         killed = 0
         for t in tuns:
-            if args.all or f":{args.port}:" in f":{t['spec']}":
+            if args.all or t["local_port"] == str(args.port).strip():
                 subprocess.run(["kill", t["pid"]], capture_output=True)
                 print(f"已关闭隧道 PID {t['pid']} (-L {t['spec']} -> {t['dest']})")
                 killed += 1
@@ -1209,7 +1218,7 @@ def cmd_tunnel(args: argparse.Namespace) -> int:
         raise HostSSHError(f"端口号必须为数字: {args.spec}")
 
     for t in _list_ssh_tunnels():
-        if f":{lport}:" in f":{t['spec']}":
+        if t["local_port"] == lport:
             print(f"隧道已在运行: PID {t['pid']} (-L {t['spec']} -> {t['dest']})")
             return 0
 
@@ -1243,7 +1252,7 @@ def _normalize_exec_argv(argv: list[str]) -> list[str]:
         return argv
 
     value_opts = {"--cwd", "--timeout", "--connect-timeout", "--user", "--jump"}
-    flag_opts = {"-s", "--stdin", "--tty", "--raw"}
+    flag_opts = {"-s", "--stdin", "--tty"}
 
     prefix = argv[: i + 1]
     rest = argv[i + 1 :]

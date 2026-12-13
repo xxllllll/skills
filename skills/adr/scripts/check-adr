@@ -15,24 +15,23 @@ import re
 import sys
 from pathlib import Path
 
-ADR_FILE_RE = re.compile(r"^(\d{4})-([a-z0-9][a-z0-9-]*)\.md$")
+ADR_FILE_RE = re.compile(r"^(\d{3,5})-([a-z0-9][a-z0-9-]*)\.md$")
 NUM_PREFIX_RE = re.compile(r"^(\d+)-.*\.md$")
 TITLE_RE = re.compile(r"^#\s+(.+?)\s*$")
 TITLE_NUM_RE = re.compile(r"\bADR[- ]?(\d{3,5})\b", re.I)
-STATUS_RE = re.compile(r"(?:^|\s|[-*•|｜。；;])(状态|Status)\s*[:：]\s*\S+", re.I)
-DATE_RE = re.compile(r"(?:日期|最后复核|Date)\s*[:：]\s*\d{4}-\d{2}-\d{2}", re.I)
+STATUS_RE = re.compile(r"(?:^|\s|[-*•|｜。；;])\*{0,2}(状态|Status)\*{0,2}\s*[:：]\*{0,2}\s*\S+", re.I)
+DATE_RE = re.compile(r"(?:(?:日期|最后复核|Date)\*{0,2}\s*[:：]\*{0,2}\s*|[（(])\d{4}-\d{2}-\d{2}\b", re.I)
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)#\s]+?\.md)(?:#[^)\s]*)?\)")
-ADR_REF_RE = re.compile(r"\bADR-(\d{4})\b")
+ADR_REF_RE = re.compile(r"\bADR-(\d{3,5})\b")
 HEADING_RE = re.compile(r"^#{2,3}\s+(.+?)\s*$")
 
 IGNORED_MD = {"readme.md", "index.md", "template.md", "templates.md"}
-PLACEHOLDER_NUMS = {"0000"}
 
 CTX_KW = ("背景", "问题", "现状", "context", "background", "motivation", "problem")
 DEC_KW = ("决定", "决策", "方案", "decision", "proposal", "design")
 TRADE_KW = ("放弃", "否决", "不做", "后果", "影响", "取舍", "代价", "consequence", "alternative", "non-goal", "trade")
 
-MAX_BYTES = 15 * 1024
+MAX_CHARS = 8000
 MAX_LINES = 250
 
 
@@ -92,6 +91,7 @@ def discover_targets(raw_path: str) -> list[tuple[str, Path]]:
 
 def next_number(directory: Path) -> str:
     nums = []
+    widths = []
     if directory.is_dir():
         for p in directory.iterdir():
             if not p.is_file() or p.suffix != ".md":
@@ -99,11 +99,14 @@ def next_number(directory: Path) -> str:
             m = NUM_PREFIX_RE.match(p.name)
             if m:
                 nums.append(int(m.group(1)))
+                if 3 <= len(m.group(1)) <= 5:
+                    widths.append(len(m.group(1)))
+    pad_w = max(set(widths), key=widths.count) if widths else 4
     nxt = (max(nums) + 1) if nums else 1
-    return f"{nxt:04d}"
+    return f"{nxt:0{pad_w}d}"
 
 
-def find_gaps(sorted_nums: list[int]) -> list[str]:
+def find_gaps(sorted_nums: list[int], pad_w: int = 4) -> list[str]:
     if not sorted_nums:
         return []
     gaps = []
@@ -111,9 +114,9 @@ def find_gaps(sorted_nums: list[int]) -> list[str]:
     for n in sorted_nums:
         if n > expected:
             if expected == n - 1:
-                gaps.append(f"{expected:04d}")
+                gaps.append(f"{expected:0{pad_w}d}")
             else:
-                gaps.append(f"{expected:04d}-{n - 1:04d}")
+                gaps.append(f"{expected:0{pad_w}d}-{n - 1:0{pad_w}d}")
         expected = max(expected, n + 1)
     return gaps
 
@@ -123,34 +126,41 @@ def audit_dir(label: str, directory: Path) -> dict:
         p for p in directory.iterdir()
         if p.is_file() and p.suffix.lower() == ".md" and p.name.lower() not in IGNORED_MD
     )
+    dir_resolved = directory.resolve()
 
     errors = []
     warnings = []
     hints = []
-    by_num: dict[str, list[str]] = {}
-    parsed = []
+    by_num: dict[int, list[str]] = {}
+    parsed: list[tuple[Path, int | None, str | None]] = []
+    widths: list[int] = []
 
     for f in md_files:
         m = ADR_FILE_RE.match(f.name)
         if not m:
-            errors.append({"file": f.name, "kind": "文件名", "detail": "应符合 NNNN-english-slug.md"})
+            errors.append({"file": f.name, "kind": "文件名", "detail": "应符合 NNNN-english-slug.md（3–5 位零填充编号）"})
             pm = NUM_PREFIX_RE.match(f.name)
-            num = pm.group(1).zfill(4) if pm else None
+            raw_n = pm.group(1) if pm else None
         else:
-            num = m.group(1)
-        if num is not None:
-            by_num.setdefault(num, []).append(f.name)
-        parsed.append((f, num))
+            raw_n = m.group(1)
+            widths.append(len(raw_n))
+        num_int = int(raw_n) if raw_n is not None else None
+        if num_int is not None:
+            by_num.setdefault(num_int, []).append(f.name)
+        parsed.append((f, num_int, raw_n))
 
-    for num, names in sorted(by_num.items()):
+    pad_w = max(set(widths), key=widths.count) if widths else 4
+
+    for num_int, names in sorted(by_num.items()):
         if len(names) > 1:
-            errors.append({"file": ", ".join(names), "kind": "重号", "detail": f"编号 {num} 重复出现 {len(names)} 次"})
+            errors.append({"file": ", ".join(names), "kind": "重号", "detail": f"编号 {num_int:0{pad_w}d} 重复出现 {len(names)} 次"})
 
-    known_nums = set(by_num.keys())
+    known_int_nums = set(by_num.keys())
 
-    for f, num in parsed:
+    for f, num_int, raw_n in parsed:
+        if raw_n is not None and len(raw_n) != pad_w and ADR_FILE_RE.match(f.name):
+            warnings.append({"file": f.name, "kind": "编号宽度", "detail": f"编号 {raw_n} 宽度与本目录惯例（{pad_w} 位）不一致"})
         raw = f.read_text(encoding="utf-8", errors="replace")
-        size_bytes = f.stat().st_size
         lines = raw.splitlines()
         cleaned = strip_fenced_code(raw)
         clean_lines = cleaned.splitlines()
@@ -159,13 +169,13 @@ def audit_dir(label: str, directory: Path) -> dict:
         first_h1 = next((TITLE_RE.match(l) for l in clean_lines[:10] if TITLE_RE.match(l)), None)
         if not first_h1:
             errors.append({"file": f.name, "kind": "缺标题", "detail": "前 10 行未找到一级标题 # ..."})
-        elif num is not None:
+        elif num_int is not None:
             tm = TITLE_NUM_RE.search(first_h1.group(1))
-            if tm and tm.group(1).zfill(4) != num:
+            if tm and int(tm.group(1)) != num_int:
                 errors.append({
                     "file": f.name,
                     "kind": "编号不符",
-                    "detail": f"文件名编号 {num} 与标题 ADR-{tm.group(1)} 不一致",
+                    "detail": f"文件名编号 {raw_n} 与标题 ADR-{tm.group(1)} 不一致",
                 })
 
         # 2. 头部元信息（前 15 行）
@@ -193,15 +203,15 @@ def audit_dir(label: str, directory: Path) -> dict:
             if missing_sec:
                 hints.append({"file": f.name, "kind": "缺章节", "detail": f"建议补充：{'、'.join(missing_sec)}"})
 
-        # 4. 体积预警（防回退成过程流水账）
-        if size_bytes > MAX_BYTES or len(lines) > MAX_LINES:
+        # 4. 体积预警（按字符数与行数判断，避免中文 UTF-8 3 字节编码误报高密度短篇）
+        if len(raw) > MAX_CHARS or len(lines) > MAX_LINES:
             hints.append({
                 "file": f.name,
                 "kind": "超长",
-                "detail": f"{round(size_bytes / 1024, 1)} KB / {len(lines)} 行，建议确认是否混入过程流水账",
+                "detail": f"{len(raw)} 字符 / {len(lines)} 行，建议确认是否混入过程流水账",
             })
 
-        # 5. 相对 .md 链接存在性
+        # 5. 相对 .md 链接存在性（同目录 ADR 互链缺失判错误；外部常态文档随演进移除仅作提示）
         seen_links = set()
         for target in MD_LINK_RE.findall(cleaned):
             if target.startswith(("http://", "https://", "mailto:")) or target in seen_links:
@@ -209,24 +219,28 @@ def audit_dir(label: str, directory: Path) -> dict:
             seen_links.add(target)
             resolved = (f.parent / target).resolve()
             if not resolved.exists():
-                errors.append({"file": f.name, "kind": "断链", "detail": f"链接目标不存在：{target}"})
+                if resolved.parent == dir_resolved or dir_resolved in resolved.parents:
+                    errors.append({"file": f.name, "kind": "断链", "detail": f"ADR 链接目标不存在：{target}"})
+                else:
+                    hints.append({"file": f.name, "kind": "外部旧链", "detail": f"外部文档已随架构演进迁移或移除：{target}"})
 
         # 6. 正文 ADR-NNNN 引用存在性
         seen_refs = set()
         for ref_num in ADR_REF_RE.findall(cleaned):
-            if ref_num in PLACEHOLDER_NUMS or ref_num in seen_refs:
+            ref_int = int(ref_num)
+            if ref_int == 0 or ref_int in seen_refs:
                 continue
-            seen_refs.add(ref_num)
-            if ref_num not in known_nums:
+            seen_refs.add(ref_int)
+            if ref_int not in known_int_nums:
                 errors.append({"file": f.name, "kind": "悬空引用", "detail": f"引用了不存在的 ADR-{ref_num}"})
 
-    int_nums = sorted({int(n) for n in known_nums})
-    gaps = find_gaps(int_nums)
+    int_nums = sorted(known_int_nums)
+    gaps = find_gaps(int_nums, pad_w=pad_w)
     return {
         "repo": label,
         "path": str(directory),
         "count": len(md_files),
-        "next": f"{(max(int_nums) + 1) if int_nums else 1:04d}",
+        "next": f"{(max(int_nums) + 1) if int_nums else 1:0{pad_w}d}",
         "gaps": gaps,
         "errors": errors,
         "warnings": warnings,

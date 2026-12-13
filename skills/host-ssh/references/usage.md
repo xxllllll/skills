@@ -91,7 +91,6 @@
 | `--connect-timeout N` | 覆盖单次连接超时秒数 |
 | `--user U` / `--jump H` | 临时覆盖用户或跳板机 |
 | `--tty` | 分配伪终端（`-tt`） |
-| `--raw` | 跳过 RouterOS 的 Linux 命令防呆拦截 |
 
 命令拼接规则：
 - 传入**单个**参数（如 `-- 'docker ps && df -h'`）：原样交给远端 shell；
@@ -114,7 +113,12 @@
 | `--no-check-arch` | 关 | 跳过本地镜像与目标主机 `arch` 一致性检查 |
 | `--remote-docker BIN` | `docker` | 自定义远端 docker 命令名 |
 
-流程：本地 `docker image inspect` → 架构校验 →（可选）远端留回滚 tag → `docker save | 压缩 | ssh | 解压 | docker load` → 核对远端与本地 Image ID 完全一致。
+流程：本地 `docker image inspect` → 架构校验 →（可选）远端留回滚 tag → `docker save | 压缩 | ssh | 解压 | docker load` → 联合核验远端与本地 Image ID 或 `.RootFS.Layers` + `.Config` 核心字段哈希（兼容 Docker containerd 存储与经典引擎）。
+
+### `tunnel`（别名 `fwd`）`start|list|stop`
+- `host-ssh tunnel start <host> <lport>:<rport>`（或 `<lport>:<rhost>:<rport>`，`--bind 127.0.0.1`）：以 `ssh -f -N -o ExitOnForwardFailure=yes -L ...` 建立确定性后台本地端口转发；同本地端口已存在转发隧道时幂等复用。
+- `host-ssh tunnel list`：仅列出带 `-N` 的纯后台本地端口转发隧道。
+- `host-ssh tunnel stop <lport> | --all`：按精确本地端口（或全部 `-N -L` 后台隧道）关闭转发，绝不误触用户带 `-L` 的交互式远程开发 SSH 会话。
 
 ---
 
