@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import shlex
@@ -17,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -726,44 +728,6 @@ def cmd_sync(args: argparse.Namespace) -> int:
     is_upload = dst_remote is not None
     host, override, remote_path = dst_remote if is_upload else src_remote  # type: ignore[misc]
 
-    if host["kind"] == "orbstack":
-        orb_bin = shutil.which("orbctl") or shutil.which("orb") or "/Applications/OrbStack.app/Contents/MacOS/bin/orbctl"
-        if Path(orb_bin).exists() or shutil.which(str(orb_bin)):
-            try:
-                st_proc = subprocess.run([orb_bin, "status"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
-                st_out = (st_proc.stdout + st_proc.stderr).strip().lower()
-                if "stopped" in st_out or "not running" in st_out:
-                    return {
-                        "name": host["name"],
-                        "ok": True,
-                        "idle": True,
-                        "ms": int((time.monotonic() - t0) * 1000),
-                        "target": meta["target"],
-                        "key": meta["key"],
-                        "remote_arch": host["arch"] or "arm64",
-                        "configured_arch": host["arch"],
-                        "arch_match": True,
-                        "docker": True,
-                        "error": None,
-                    }
-                ls_proc = subprocess.run([orb_bin, "list"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
-                if ls_proc.returncode == 0 and not ls_proc.stdout.strip():
-                    return {
-                        "name": host["name"],
-                        "ok": True,
-                        "idle": True,
-                        "ms": int((time.monotonic() - t0) * 1000),
-                        "target": meta["target"],
-                        "key": meta["key"],
-                        "remote_arch": host["arch"] or "arm64",
-                        "configured_arch": host["arch"],
-                        "arch_match": True,
-                        "docker": True,
-                        "error": None,
-                    }
-            except Exception:
-                pass
-
     if host["kind"] == "routeros":
         raise HostSSHError(f"目标 {host['name']} 为 RouterOS，不支持 sync。")
 
@@ -816,8 +780,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
         p_ssh = subprocess.Popen(ssh_full, stdin=p_tar.stdout)
         assert p_tar.stdout is not None
         p_tar.stdout.close()
-        rc_ssh = p_ssh.wait()
-        rc_tar = p_tar.wait()
+        try:
+            rc_ssh = p_ssh.wait(timeout=args.timeout)
+            rc_tar = p_tar.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p_ssh.kill()
+            p_tar.kill()
+            eprint(f"[host-ssh] tar sync 超时 ({args.timeout}s): target={meta['target']}")
+            return 124
         elapsed = time.monotonic() - t0
         if rc_tar != 0 or rc_ssh != 0:
             eprint(
@@ -852,7 +822,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
         local_dst = expand_path(args.dst) or args.dst
         rsync_cmd.extend([remote_spec, local_dst])
 
-    proc = subprocess.run(rsync_cmd, timeout=args.timeout)
+    try:
+        proc = subprocess.run(rsync_cmd, timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        eprint(f"[host-ssh] rsync 超时 ({args.timeout}s): target={meta['target']}")
+        return 124
     if proc.returncode != 0:
         eprint(
             f"[host-ssh] rsync 失败 (exit {proc.returncode}): target={meta['target']} key={meta['key']}\n"
@@ -872,20 +846,30 @@ def cmd_image_push(args: argparse.Namespace) -> int:
         raise HostSSHError("本机未找到 `docker` 命令。")
 
     image = args.image
+    insp_fmt = (
+        "{{.Id}}|{{.Architecture}}|{{.Size}}|{{json .RootFS.Layers}}"
+        "|{{json .Config.Env}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}|{{.Config.WorkingDir}}"
+    )
     insp = subprocess.run(
-        ["docker", "image", "inspect", "--format", "{{.Id}}|{{.Architecture}}|{{.Size}}", image],
+        ["docker", "image", "inspect", "--format", insp_fmt, image],
         capture_output=True,
         text=True,
     )
     if insp.returncode != 0:
         raise HostSSHError(f"本地未找到 Docker 镜像 `{image}`:\n{(insp.stderr or insp.stdout).strip()}")
 
-    parts = insp.stdout.strip().split("|")
-    if len(parts) != 3:
+    parts = insp.stdout.strip().split("|", 4)
+    if len(parts) != 5:
         raise HostSSHError(f"无法解析镜像元信息: {insp.stdout.strip()}")
-    local_id, raw_arch, raw_size = parts
+    local_id, raw_arch, raw_size, raw_layers, local_cfg_blob = parts
     local_arch = norm_arch(raw_arch)
     size_mb = int(raw_size) / (1024 * 1024)
+    local_cfg_hash = hashlib.sha256(local_cfg_blob.strip().encode("utf-8")).hexdigest()[:24]
+    try:
+        parsed_layers = json.loads(raw_layers)
+        local_layers = [str(x) for x in parsed_layers] if isinstance(parsed_layers, list) else []
+    except json.JSONDecodeError:
+        local_layers = []
 
     # Architecture guardrail
     host_arch = host["arch"]
@@ -942,10 +926,16 @@ def cmd_image_push(args: argparse.Namespace) -> int:
         comp_argv = None
         remote_load = f"{q_docker} load"
 
-    remote_script = (
-        f"set -e; {remote_load}; "
-        f"printf 'HOST_SSH_REMOTE_ID=%s\\n' \"$({q_docker} image inspect --format '{{{{.Id}}}}' {q_img})\""
+    remote_fmt = (
+        "{{.Id}}|{{.Architecture}}|{{json .RootFS.Layers}}"
+        "|{{json .Config.Env}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}|{{.Config.WorkingDir}}"
     )
+    inner_bash = (
+        f"set -euo pipefail; {remote_load}; "
+        f"meta=$({q_docker} image inspect --format {shlex.quote(remote_fmt)} {q_img}); "
+        f"printf 'HOST_SSH_REMOTE_META=%s\\n' \"$meta\""
+    )
+    remote_script = f"bash -c {shlex.quote(inner_bash)}"
 
     print(
         f"推送镜像: {image} ({size_mb:.1f} MiB, arch={local_arch or '?'}) "
@@ -953,36 +943,37 @@ def cmd_image_push(args: argparse.Namespace) -> int:
     )
     t0 = time.monotonic()
 
-    p_save = subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert p_save.stdout is not None
+    with tempfile.TemporaryFile() as save_err_fp, tempfile.TemporaryFile() as comp_err_fp:
+        p_save = subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE, stderr=save_err_fp)
+        assert p_save.stdout is not None
 
-    p_comp: subprocess.Popen[bytes] | None = None
-    ssh_stdin = p_save.stdout
-    if comp_argv is not None:
-        p_comp = subprocess.Popen(comp_argv, stdin=p_save.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_save.stdout.close()
-        assert p_comp.stdout is not None
-        ssh_stdin = p_comp.stdout
+        p_comp: subprocess.Popen[bytes] | None = None
+        ssh_stdin = p_save.stdout
+        if comp_argv is not None:
+            p_comp = subprocess.Popen(comp_argv, stdin=p_save.stdout, stdout=subprocess.PIPE, stderr=comp_err_fp)
+            p_save.stdout.close()
+            assert p_comp.stdout is not None
+            ssh_stdin = p_comp.stdout
 
-    p_ssh = subprocess.Popen(
-        ssh_argv + [dest, remote_script],
-        stdin=ssh_stdin,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    ssh_stdin.close()
+        p_ssh = subprocess.Popen(
+            ssh_argv + [dest, remote_script],
+            stdin=ssh_stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ssh_stdin.close()
 
-    ssh_out, ssh_err = p_ssh.communicate()
-    comp_err = b""
-    rc_comp = 0
-    if p_comp is not None:
-        _, comp_err = p_comp.communicate()
-        rc_comp = p_comp.returncode
-    _, save_err = p_save.communicate()
-    rc_save = p_save.returncode
-    rc_ssh = p_ssh.returncode
-    elapsed = time.monotonic() - t0
+        ssh_out, ssh_err = p_ssh.communicate()
+        rc_comp = p_comp.wait() if p_comp is not None else 0
+        rc_save = p_save.wait()
+        rc_ssh = p_ssh.returncode
+        elapsed = time.monotonic() - t0
+
+        save_err_fp.seek(0)
+        save_err = save_err_fp.read()
+        comp_err_fp.seek(0)
+        comp_err = comp_err_fp.read()
 
     if rc_save != 0 or rc_comp != 0 or rc_ssh != 0:
         if save_err:
@@ -999,22 +990,55 @@ def cmd_image_push(args: argparse.Namespace) -> int:
             exit_code=rc_ssh or rc_comp or rc_save or 1,
         )
 
-    remote_id = None
+    remote_meta = None
     for line in ssh_out.splitlines():
-        if line.startswith("HOST_SSH_REMOTE_ID="):
-            remote_id = line.split("=", 1)[1].strip()
+        if line.startswith("HOST_SSH_REMOTE_META="):
+            remote_meta = line.split("=", 1)[1].strip()
         elif line.strip():
             print(line)
 
-    if remote_id != local_id:
+    if not remote_meta:
+        raise HostSSHError("远端加载后未能读取镜像元信息（HOST_SSH_REMOTE_META 为空）", exit_code=1)
+
+    r_parts = remote_meta.split("|", 3)
+    if len(r_parts) < 3 or not r_parts[0].strip():
+        raise HostSSHError(f"远端镜像元信息格式异常: {remote_meta}", exit_code=1)
+    remote_id = r_parts[0].strip()
+    remote_raw_arch = r_parts[1].strip()
+    remote_raw_layers = r_parts[2].strip()
+    remote_cfg_blob = r_parts[3].strip() if len(r_parts) == 4 else ""
+    remote_cfg_hash = hashlib.sha256(remote_cfg_blob.encode("utf-8")).hexdigest()[:24] if remote_cfg_blob else ""
+    remote_arch = norm_arch(remote_raw_arch)
+    try:
+        r_parsed = json.loads(remote_raw_layers)
+        remote_layers = [str(x) for x in r_parsed] if isinstance(r_parsed, list) else []
+    except json.JSONDecodeError:
+        remote_layers = []
+
+    if not args.no_check_arch and local_arch and remote_arch and local_arch != remote_arch:
         raise HostSSHError(
-            f"远端加载后的 Image ID 与本地不一致！\n"
-            f"  local:  {local_id}\n"
-            f"  remote: {remote_id or '(empty)'}",
+            f"远端加载后的镜像架构不一致！local={local_arch}, remote={remote_arch}",
             exit_code=1,
         )
 
-    print(f"推送并核验完成 ({elapsed:.1f}s): ID={remote_id}")
+    id_match = (remote_id == local_id)
+    cfg_match = (not remote_cfg_hash) or (remote_cfg_hash == local_cfg_hash)
+    layers_match = (bool(local_layers) and remote_layers == local_layers and cfg_match)
+    if not (id_match or layers_match):
+        raise HostSSHError(
+            f"远端加载后的镜像摘要与本地不一致！\n"
+            f"  local:  id={local_id} layers={len(local_layers)} cfg={local_cfg_hash}\n"
+            f"  remote: id={remote_id} layers={len(remote_layers)} cfg={remote_cfg_hash or '(none)'}",
+            exit_code=1,
+        )
+
+    if id_match:
+        print(f"推送并核验完成 ({elapsed:.1f}s): ID={remote_id}")
+    else:
+        print(
+            f"推送并核验完成 ({elapsed:.1f}s): RootFS {len(local_layers)} 层摘要一致 "
+            f"(containerd={local_id[:19]} -> engine={remote_id[:19]})"
+        )
     return 0
 
 
