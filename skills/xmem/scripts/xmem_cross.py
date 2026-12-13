@@ -303,6 +303,12 @@ def _discover_sources() -> list[tuple[Path, str]]:
             for fn in files:
                 if fn.endswith(".md") and not fn.startswith("."):
                     found.append((Path(root) / fn, "memory"))
+    pi_hskills = HOME / ".pi" / "agent" / "pi-hermes-memory" / "skills"
+    if pi_hskills.is_dir():
+        for root, _, files in os.walk(pi_hskills):
+            for fn in files:
+                if fn.endswith(".md") and not fn.startswith("."):
+                    found.append((Path(root) / fn, "memory"))
 
     # 2. Project ADRs & AGENTS.md
     if CODE_ROOT.is_dir():
