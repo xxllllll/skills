@@ -441,6 +441,44 @@ def _probe_single_host(cfg: dict[str, Any], host: dict[str, Any], timeout: int) 
             "error": str(exc),
         }
 
+    if host["kind"] == "orbstack":
+        orb_bin = shutil.which("orbctl") or shutil.which("orb") or "/Applications/OrbStack.app/Contents/MacOS/bin/orbctl"
+        if Path(orb_bin).exists() or shutil.which(str(orb_bin)):
+            try:
+                st_proc = subprocess.run([orb_bin, "status"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+                st_out = (st_proc.stdout + st_proc.stderr).strip().lower()
+                if "stopped" in st_out or "not running" in st_out:
+                    return {
+                        "name": host["name"],
+                        "ok": True,
+                        "idle": True,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "target": meta["target"],
+                        "key": meta["key"],
+                        "remote_arch": host["arch"] or "arm64",
+                        "configured_arch": host["arch"],
+                        "arch_match": True,
+                        "docker": True,
+                        "error": None,
+                    }
+                ls_proc = subprocess.run([orb_bin, "list"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+                if ls_proc.returncode == 0 and not ls_proc.stdout.strip():
+                    return {
+                        "name": host["name"],
+                        "ok": True,
+                        "idle": True,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "target": meta["target"],
+                        "key": meta["key"],
+                        "remote_arch": host["arch"] or "arm64",
+                        "configured_arch": host["arch"],
+                        "arch_match": True,
+                        "docker": True,
+                        "error": None,
+                    }
+            except Exception:
+                pass
+
     if host["kind"] == "routeros":
         probe_cmd = ":put [/system resource get architecture-name]"
     else:
@@ -529,14 +567,17 @@ def cmd_test(args: argparse.Namespace) -> int:
         print(json.dumps(results, ensure_ascii=False, indent=2))
     else:
         for r in results:
-            status = "OK  " if r["ok"] else "FAIL"
+            status = "IDLE" if r.get("idle") else ("OK  " if r["ok"] else "FAIL")
             if r["ok"]:
                 arch_info = r["remote_arch"] or "-"
                 if r["arch_match"] is False:
                     arch_info += f" (MISMATCH: config={r['configured_arch']})"
-                docker_info = (
-                    "docker=yes" if r["docker"] is True else ("docker=no" if r["docker"] is False else "routeros")
-                )
+                if r.get("idle"):
+                    docker_info = "docker=on-demand (stopped/no-vm)"
+                else:
+                    docker_info = (
+                        "docker=yes" if r["docker"] is True else ("docker=no" if r["docker"] is False else "routeros")
+                    )
                 print(
                     f"[{status}] {r['name']:<12} {r['ms']:>4}ms  {r['target']:<26} arch={arch_info:<10} {docker_info}"
                 )
@@ -684,6 +725,44 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     is_upload = dst_remote is not None
     host, override, remote_path = dst_remote if is_upload else src_remote  # type: ignore[misc]
+
+    if host["kind"] == "orbstack":
+        orb_bin = shutil.which("orbctl") or shutil.which("orb") or "/Applications/OrbStack.app/Contents/MacOS/bin/orbctl"
+        if Path(orb_bin).exists() or shutil.which(str(orb_bin)):
+            try:
+                st_proc = subprocess.run([orb_bin, "status"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+                st_out = (st_proc.stdout + st_proc.stderr).strip().lower()
+                if "stopped" in st_out or "not running" in st_out:
+                    return {
+                        "name": host["name"],
+                        "ok": True,
+                        "idle": True,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "target": meta["target"],
+                        "key": meta["key"],
+                        "remote_arch": host["arch"] or "arm64",
+                        "configured_arch": host["arch"],
+                        "arch_match": True,
+                        "docker": True,
+                        "error": None,
+                    }
+                ls_proc = subprocess.run([orb_bin, "list"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+                if ls_proc.returncode == 0 and not ls_proc.stdout.strip():
+                    return {
+                        "name": host["name"],
+                        "ok": True,
+                        "idle": True,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "target": meta["target"],
+                        "key": meta["key"],
+                        "remote_arch": host["arch"] or "arm64",
+                        "configured_arch": host["arch"],
+                        "arch_match": True,
+                        "docker": True,
+                        "error": None,
+                    }
+            except Exception:
+                pass
 
     if host["kind"] == "routeros":
         raise HostSSHError(f"目标 {host['name']} 为 RouterOS，不支持 sync。")
@@ -1026,7 +1105,98 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--jump", help="临时指定跳板机名")
     p_push.set_defaults(func=cmd_image_push)
 
+    p_tun = sub.add_parser("tunnel", aliases=["fwd"], help="确定性后台 SSH 本地端口转发（免手敲裸 ssh -L）")
+    tun_sub = p_tun.add_subparsers(dest="tunnel_action", required=True)
+    p_tstart = tun_sub.add_parser("start", help="后台启动本地端口转发，如: host-ssh tunnel start nas 6080:6080")
+    p_tstart.add_argument("host", help="目标主机名或别名")
+    p_tstart.add_argument("spec", help="端口映射 <local_port>:<remote_port> 或 <local_port>:<remote_host>:<remote_port>")
+    p_tstart.add_argument("--bind", default="127.0.0.1", help="本地监听地址（默认 127.0.0.1）")
+    p_tstart.add_argument("--user", help="临时覆盖登录用户")
+    p_tstart.add_argument("--jump", help="临时指定跳板机名")
+    p_tlist = tun_sub.add_parser("list", aliases=["ls"], help="列出当前活跃的 host-ssh 端口转发隧道")
+    p_tstop = tun_sub.add_parser("stop", help="停止指定本地端口（或 --all 全部）转发隧道")
+    p_tstop.add_argument("port", nargs="?", default="", help="要关闭的本地端口号")
+    p_tstop.add_argument("--all", action="store_true", help="关闭全部由 ssh -N -L 启动的本地转发隧道")
+    p_tun.set_defaults(func=cmd_tunnel)
+
     return parser
+
+
+def _list_ssh_tunnels() -> list[dict[str, str]]:
+    proc = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True)
+    items: list[dict[str, str]] = []
+    for line in proc.stdout.splitlines():
+        s = line.strip()
+        if not s or "ssh " not in s or " -L " not in s:
+            continue
+        parts = s.split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid, cmdline = parts[0], parts[1]
+        if not (cmdline.startswith("ssh ") or "/ssh " in cmdline):
+            continue
+        toks = shlex.split(cmdline)
+        spec = ""
+        for idx, t in enumerate(toks):
+            if t == "-L" and idx + 1 < len(toks):
+                spec = toks[idx + 1]
+                break
+        dest = toks[-1] if toks else ""
+        items.append({"pid": pid, "spec": spec, "dest": dest, "cmd": cmdline})
+    return items
+
+
+def cmd_tunnel(args: argparse.Namespace) -> int:
+    act = args.tunnel_action
+    if act in ("list", "ls"):
+        tuns = _list_ssh_tunnels()
+        if not tuns:
+            print("(当前无活跃 SSH 本地端口转发隧道)")
+            return 0
+        for t in tuns:
+            print(f"PID {t['pid']:<7}  -L {t['spec']:<28} -> {t['dest']}")
+        return 0
+
+    if act == "stop":
+        tuns = _list_ssh_tunnels()
+        if not args.all and not args.port:
+            raise HostSSHError("请指定要停止的本地端口（如 `host-ssh tunnel stop 6080`）或传入 `--all`。")
+        killed = 0
+        for t in tuns:
+            if args.all or f":{args.port}:" in f":{t['spec']}":
+                subprocess.run(["kill", t["pid"]], capture_output=True)
+                print(f"已关闭隧道 PID {t['pid']} (-L {t['spec']} -> {t['dest']})")
+                killed += 1
+        if killed == 0:
+            print("未找到匹配的活跃隧道。")
+        return 0
+
+    # start
+    cfg = load_config(resolve_config_path(args.config))
+    host, override = find_host(cfg, args.host)
+    parts = args.spec.split(":")
+    if len(parts) == 2:
+        lport, rhost, rport = parts[0], "127.0.0.1", parts[1]
+    elif len(parts) == 3:
+        lport, rhost, rport = parts[0], parts[1], parts[2]
+    else:
+        raise HostSSHError(f"端口映射格式无效: {args.spec}（应为 <lport>:<rport> 或 <lport>:<rhost>:<rport>）")
+    if not (lport.isdigit() and rport.isdigit()):
+        raise HostSSHError(f"端口号必须为数字: {args.spec}")
+
+    for t in _list_ssh_tunnels():
+        if f":{lport}:" in f":{t['spec']}":
+            print(f"隧道已在运行: PID {t['pid']} (-L {t['spec']} -> {t['dest']})")
+            return 0
+
+    argv, dest, _ = build_ssh_base(cfg, host, target_override=override, user_override=args.user, jump_override=args.jump)
+    fwd_spec = f"{args.bind}:{lport}:{rhost}:{rport}"
+    full_cmd = argv + ["-f", "-N", "-o", "ExitOnForwardFailure=yes", "-L", fwd_spec, dest]
+    proc = subprocess.run(full_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise HostSSHError(f"启动隧道失败 (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}", exit_code=proc.returncode)
+    print(f"隧道已建立: {fwd_spec} via {host['name']} ({dest})")
+    return 0
 
 
 def _normalize_exec_argv(argv: list[str]) -> list[str]:

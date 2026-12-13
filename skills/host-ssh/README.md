@@ -54,6 +54,11 @@ scripts/host-ssh sync ./ cloud:/srv/app --tar --exclude node_modules --exclude .
 # 本地构建镜像流式推送到远端并核验 Image ID
 scripts/host-ssh image-push app myapp:latest --backup-tag myapp:prev
 scripts/host-ssh image-push app myapp:latest --compress zstd
+
+# 确定性后台本地端口转发（免手敲裸 ssh -N -L）
+scripts/host-ssh tunnel start app 6080:6080
+scripts/host-ssh tunnel list
+scripts/host-ssh tunnel stop 6080
 ```
 
 ## 目录结构
