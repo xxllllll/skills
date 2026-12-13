@@ -1840,7 +1840,7 @@ def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
     else:
         cross_max = max(0, int(args.max_chars))
 
-    if any(tgt.startswith(pfx) for pfx in ("agy:", "codex:", "pi:", "claude:", "memory:", "adr:")):
+    if any(tgt.startswith(pfx) for pfx in ("agy:", "codex:", "pi:", "claude:", "memo:", "memory:", "adr:", "rollout:", "vault:")):
         doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools, project=args.project)
         if doc is not None:
             return _emit_cross_doc(doc, args)
@@ -1849,6 +1849,14 @@ def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
     opts = _opts_from_args(args)
     is_full_uuid = bool(re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", tgt))
     looks_hex_id = is_full_uuid or bool(re.fullmatch(r"[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]+)*", tgt))
+
+    # Exact Tier 0/1/2 memory, project profile, ADR path, or skill name takes precedence over fuzzy AGY chat titles.
+    if tgt.lower() not in ("current", "self", ".") and not tgt.isdigit() and not looks_hex_id:
+        exact_doc = xmem_cross.resolve_cross_doc(
+            tgt, max_chars=cross_max, no_tools=args.no_tools, project=args.project, exact_only=True
+        )
+        if exact_doc is not None:
+            return _emit_cross_doc(exact_doc, args)
 
     def _resolve_agy_proj() -> Optional[str]:
         return resolve_project_id(client, args.project, all_projects=args.all_projects)
@@ -1875,8 +1883,6 @@ def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
             if is_full_uuid:
                 raise TargetNotFoundError(f"UUID '{tgt}' not found in Antigravity or cross-agent index.")
         except ValueError:
-            if not args.project:
-                raise
             doc = xmem_cross.resolve_cross_doc(
                 tgt, max_chars=cross_max, no_tools=args.no_tools, id_only=True, project=args.project
             )
@@ -1901,9 +1907,12 @@ def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
                 return _emit_cross_doc(doc, args)
             raise
         except ValueError:
-            if not args.project or tgt.lower() in ("current", "self", "."):
+            if tgt.lower() in ("current", "self", "."):
                 raise
-            doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools, project=args.project)
+            try:
+                doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools, project=args.project)
+            except ValueError:
+                doc = None
             if doc is not None:
                 return _emit_cross_doc(doc, args)
             raise
@@ -2296,7 +2305,7 @@ def cmd_index(_client: ConversationClient, args: argparse.Namespace) -> int:
 def cmd_memo(_client: ConversationClient, args: argparse.Namespace) -> int:
     if args.memo_action == "add":
         return xmem_cross.cmd_memo_add(args.title, args.body, project=args.project, tag=args.tag)
-    return xmem_cross.cmd_memo_list(limit=args.limit)
+    return xmem_cross.cmd_memo_list(limit=args.limit, project=args.project)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2350,7 +2359,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument(
         "--source",
         default="all",
-        help="Comma-separated sources: all (default), memory, adr, agy, codex, pi, claude, or agy-deep.",
+        help="Comma-separated sources: all (default), memo, adr, memory, vault, rollout, agy, codex, pi, claude, or agy-deep.",
     )
     p_search.add_argument("-n", "--limit", type=int, default=25, help="Max matched documents to show (default: 25).")
     p_search.add_argument(
@@ -2439,6 +2448,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_madd.add_argument("--tag", default="ops", help="Category tag (pitfall|decision|ops|env).")
     p_mlist = memo_sub.add_parser("list", aliases=["ls"], help="List recorded shared memos.")
     p_mlist.add_argument("-n", "--limit", type=int, default=20)
+    p_mlist.add_argument("--project", default="", help="Filter memos by project name.")
     p_memo.set_defaults(func=cmd_memo)
 
     return parser
