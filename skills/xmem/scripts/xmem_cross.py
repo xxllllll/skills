@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""Cross-agent SQLite FTS5 (trigram) memory, ADR & session index/reader for xmem.
+
+Zero third-party dependencies (pure Python 3 stdlib + built-in SQLite 3.34+ FTS5).
+Indexes and reads across:
+  1. memory : ~/.config/magpie/shared-memory/MEMO.md, Codex memories, Pi hermes-memory
+  2. adr    : /Volumes/Other/Code/*/{AGENTS.md,CLAUDE.md,GEMINI.md,docs/**/*.md}
+  3. agy    : ~/.gemini/antigravity/brain/*/transcript.jsonl
+  4. codex  : ~/.codex/{sessions,archived_sessions}/**/*.jsonl
+  5. pi     : ~/.pi/agent/sessions/**/*.jsonl
+  6. claude : ~/.claude/projects/**/*.jsonl
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import glob
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+HOME = Path.home()
+CODE_ROOT = Path("/Volumes/Other/Code")
+CACHE_DIR = HOME / ".cache" / "xmem"
+DB_PATH = CACHE_DIR / "fts.sqlite"
+STAMP_PATH = CACHE_DIR / ".last_sync"
+SYNC_TTL_SEC = 20.0
+SHARED_MEMO_PATH = HOME / ".config" / "magpie" / "shared-memory" / "MEMO.md"
+
+SOURCE_PRIORITY = {
+    "memory": 0,
+    "adr": 1,
+    "agy": 2,
+    "codex": 2,
+    "pi": 2,
+    "claude": 2,
+}
+
+RE_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+RE_UUID_TAIL = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+SKIP_CODE_DIRS = {".git", "node_modules", "target", ".next", "dist", "build", "third_party", "__pycache__", ".venv"}
+
+
+def _connect_db() -> sqlite3.Connection:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(DB_PATH), timeout=15.0)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS files_meta (
+            path TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            doc_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            title TEXT NOT NULL,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
+            path UNINDEXED,
+            source UNINDEXED,
+            doc_id UNINDEXED,
+            project,
+            title,
+            body,
+            tokenize='trigram'
+        )
+        """
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_meta_doc_id ON files_meta(doc_id)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_meta_source ON files_meta(source)")
+    return con
+
+
+def _infer_project_from_path(p_str: str) -> str:
+    m = re.search(r"/Volumes/Other/[Cc]ode/([^/]+)", p_str)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"--Volumes-Other-[Cc]ode-([^-/\s]+)", p_str)
+    if m2:
+        return m2.group(1)
+    return ""
+
+
+def _read_bounded_lines(path: Path, head_bytes: int = 320_000, tail_bytes: int = 480_000) -> list[str]:
+    try:
+        sz = path.stat().st_size
+        with open(path, "rb") as f:
+            if sz <= head_bytes + tail_bytes:
+                raw = f.read()
+            else:
+                h = f.read(head_bytes)
+                f.seek(max(head_bytes, sz - tail_bytes))
+                t = f.read()
+                t_nl = t.find(b"\n")
+                if t_nl >= 0:
+                    t = t[t_nl + 1 :]
+                raw = h + b"\n" + t
+        return raw.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _extract_markdown_doc(path: Path, source: str) -> tuple[str, str, str, str]:
+    try:
+        raw = path.read_bytes()[:262_144].decode("utf-8", errors="replace")
+    except OSError:
+        return path.stem, "", path.name, ""
+    proj = _infer_project_from_path(str(path))
+    if not proj and "projects-memory" in str(path):
+        parts = path.parts
+        if "projects-memory" in parts:
+            idx = parts.index("projects-memory")
+            if idx + 1 < len(parts):
+                proj = parts[idx + 1]
+    title = path.name
+    for line in raw.splitlines()[:25]:
+        s = line.strip()
+        if s.startswith("#"):
+            title = s.lstrip("#").strip()[:100] or path.name
+            break
+    doc_id = f"{path.parent.name}/{path.name}" if source == "adr" else path.stem
+    return doc_id, proj, title, raw
+
+
+def _extract_agy_doc(path: Path) -> tuple[str, str, str, str]:
+    # path: ~/.gemini/antigravity/brain/<cid>/.system_generated/logs/transcript.jsonl
+    cid = path.parts[-4]
+    lines = _read_bounded_lines(path, head_bytes=300_000, tail_bytes=500_000)
+    proj = ""
+    title = ""
+    chunks: list[str] = []
+    budget = 140_000
+    used = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        stype = obj.get("type", "")
+        content = str(obj.get("content") or "")
+        if not proj and "Active Workspaces:" in content:
+            m = re.search(r"Active Workspaces:\s*\n-\s*([^\n]+)", content)
+            if m:
+                proj = _infer_project_from_path(m.group(1)) or Path(m.group(1).strip()).name
+        if stype == "USER_INPUT":
+            m = RE_USER_REQ.search(content)
+            txt = (m.group(1) if m else content).strip()
+            if txt and not title:
+                title = txt.splitlines()[0][:90]
+            if txt:
+                seg = f"[USER] {txt[:4000]}"
+                chunks.append(seg)
+                used += len(seg)
+        elif stype == "CHECKPOINT":
+            seg = f"[SUMMARY] {content[:8000]}"
+            chunks.append(seg)
+            used += len(seg)
+        elif stype == "PLANNER_RESPONSE":
+            vis = content.strip()
+            if vis:
+                seg = f"[ASSISTANT] {vis[:4000]}"
+                chunks.append(seg)
+                used += len(seg)
+            for tc in (obj.get("tool_calls") or [])[:6]:
+                tname = tc.get("name", "")
+                if tname in ("update_focus", "update_steps"):
+                    continue
+                args = tc.get("args") or {}
+                cmd = args.get("CommandLine") or args.get("Path") or ""
+                if cmd:
+                    seg = f"[TOOL:{tname}] {str(cmd)[:300]}"
+                    chunks.append(seg)
+                    used += len(seg)
+        if used >= budget:
+            break
+    return cid, proj, (title or f"AGY {cid[:8]}"), "\n".join(chunks)
+
+
+def _extract_text_from_msg_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                itype = item.get("type", "")
+                if itype in ("thinking", "reasoning", "redacted_thinking"):
+                    continue
+                txt = item.get("text") or item.get("input_text") or item.get("output_text") or ""
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_codex_doc(path: Path) -> tuple[str, str, str, str]:
+    m = RE_UUID_TAIL.search(path.name)
+    cid = m.group(1) if m else path.stem
+    lines = _read_bounded_lines(path, head_bytes=260_000, tail_bytes=420_000)
+    proj = ""
+    title = ""
+    chunks: list[str] = []
+    used = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        otype = obj.get("type", "")
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+        if not proj:
+            cwd = payload.get("cwd") or obj.get("cwd") or ""
+            if cwd:
+                proj = _infer_project_from_path(str(cwd)) or Path(str(cwd)).name
+        role = payload.get("role") or ("user" if otype == "user_message" else ("assistant" if otype == "agent_message" else ""))
+        if role == "developer":
+            continue
+        txt = payload.get("message") if isinstance(payload.get("message"), str) else _extract_text_from_msg_content(payload.get("content"))
+        if not txt and isinstance(obj.get("text"), str):
+            txt = obj["text"]
+        if isinstance(txt, str) and txt.strip():
+            s = txt.strip()
+            if role == "user" and not title and not s.startswith("<environment_context"):
+                title = s.splitlines()[0][:90]
+            if not s.startswith("<environment_context"):
+                tag = (role or "NOTE").upper()
+                seg = f"[{tag}] {s[:4000]}"
+                chunks.append(seg)
+                used += len(seg)
+        if used >= 120_000:
+            break
+    return cid, proj, (title or f"Codex {cid[:8]}"), "\n".join(chunks)
+
+
+def _extract_pi_or_claude_doc(path: Path, source: str) -> tuple[str, str, str, str]:
+    m = RE_UUID_TAIL.search(path.name)
+    cid = m.group(1) if m else path.stem
+    lines = _read_bounded_lines(path, head_bytes=220_000, tail_bytes=360_000)
+    proj = _infer_project_from_path(str(path))
+    title = ""
+    chunks: list[str] = []
+    used = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not proj and obj.get("cwd"):
+            proj = _infer_project_from_path(str(obj["cwd"])) or Path(str(obj["cwd"])).name
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+        role = msg.get("role") or obj.get("type") or ""
+        if role not in ("user", "assistant", "human"):
+            continue
+        txt = _extract_text_from_msg_content(msg.get("content"))
+        if txt:
+            s = txt.strip()
+            if role in ("user", "human") and not title:
+                title = s.splitlines()[0][:90]
+            seg = f"[{role.upper()}] {s[:3500]}"
+            chunks.append(seg)
+            used += len(seg)
+        if used >= 110_000:
+            break
+    return cid, proj, (title or f"{source} {cid[:8]}"), "\n".join(chunks)
+
+
+def _discover_sources() -> list[tuple[Path, str]]:
+    found: list[tuple[Path, str]] = []
+
+    # 1. Distilled Memories
+    mem_candidates = [
+        SHARED_MEMO_PATH,
+        HOME / ".codex" / "memories" / "MEMORY.md",
+        HOME / ".pi" / "agent" / "pi-hermes-memory" / "MEMORY.md",
+        HOME / ".pi" / "agent" / "pi-hermes-memory" / "failures.md",
+        HOME / ".pi" / "agent" / "pi-hermes-memory" / "USER.md",
+    ]
+    for p in mem_candidates:
+        if p.is_file():
+            found.append((p, "memory"))
+    for p_str in glob.glob(str(HOME / ".codex" / "memories" / "rollout_summaries" / "*.md")):
+        found.append((Path(p_str), "memory"))
+    pm_root = HOME / ".pi" / "agent" / "projects-memory"
+    if pm_root.is_dir():
+        for root, _, files in os.walk(pm_root):
+            for fn in files:
+                if fn.endswith(".md") and not fn.startswith("."):
+                    found.append((Path(root) / fn, "memory"))
+
+    # 2. Project ADRs & AGENTS.md
+    if CODE_ROOT.is_dir():
+        for entry in sorted(CODE_ROOT.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            for top_doc in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+                td = entry / top_doc
+                if td.is_file():
+                    found.append((td, "adr"))
+            docs_dir = entry / "docs"
+            if docs_dir.is_dir():
+                for root, dirs, files in os.walk(docs_dir):
+                    dirs[:] = [d for d in dirs if d not in SKIP_CODE_DIRS]
+                    for fn in files:
+                        if fn.endswith(".md"):
+                            fp = Path(root) / fn
+                            try:
+                                if fp.stat().st_size <= 262_144:
+                                    found.append((fp, "adr"))
+                            except OSError:
+                                pass
+
+    # 3. Antigravity sessions
+    for p_str in glob.glob(str(HOME / ".gemini" / "antigravity" / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl")):
+        found.append((Path(p_str), "agy"))
+
+    # 4. Codex sessions
+    for sub in ("sessions", "archived_sessions"):
+        c_root = HOME / ".codex" / sub
+        if c_root.is_dir():
+            for root, _, files in os.walk(c_root):
+                for fn in files:
+                    if fn.endswith(".jsonl"):
+                        found.append((Path(root) / fn, "codex"))
+
+    # 5. Pi sessions
+    pi_root = HOME / ".pi" / "agent" / "sessions"
+    if pi_root.is_dir():
+        for root, _, files in os.walk(pi_root):
+            for fn in files:
+                if fn.endswith(".jsonl"):
+                    found.append((Path(root) / fn, "pi"))
+
+    # 6. Claude sessions
+    cl_root = HOME / ".claude" / "projects"
+    if cl_root.is_dir():
+        for root, _, files in os.walk(cl_root):
+            for fn in files:
+                if fn.endswith(".jsonl"):
+                    found.append((Path(root) / fn, "claude"))
+
+    return found
+
+
+def sync_index(rebuild: bool = False, quiet: bool = True, force: bool = False) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    if not rebuild and not force and quiet and DB_PATH.exists() and STAMP_PATH.exists():
+        try:
+            if (time.time() - STAMP_PATH.stat().st_mtime) < SYNC_TTL_SEC:
+                con = _connect_db()
+                counts = dict(con.execute("SELECT source, count(*) FROM files_meta GROUP BY source").fetchall())
+                con.close()
+                return {
+                    "db_path": str(DB_PATH),
+                    "updated": 0,
+                    "skipped": sum(counts.values()),
+                    "removed": 0,
+                    "counts": counts,
+                    "total_docs": sum(counts.values()),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "cached_ttl": True,
+                }
+        except OSError:
+            pass
+    if rebuild and DB_PATH.exists():
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(DB_PATH) + suffix)
+            if p.exists():
+                p.unlink()
+
+    con = _connect_db()
+    existing: dict[str, tuple[float, int]] = {
+        row[0]: (row[1], row[2])
+        for row in con.execute("SELECT path, mtime, size FROM files_meta").fetchall()
+    }
+
+    candidates = _discover_sources()
+    seen_paths: set[str] = set()
+    updated = 0
+    skipped = 0
+
+    with con:
+        for path, source in candidates:
+            p_str = str(path)
+            seen_paths.add(p_str)
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            prev = existing.get(p_str)
+            if prev is not None and abs(prev[0] - st.st_mtime) < 1e-3 and prev[1] == st.st_size:
+                skipped += 1
+                continue
+
+            if source in ("memory", "adr"):
+                doc_id, proj, title, body = _extract_markdown_doc(path, source)
+            elif source == "agy":
+                doc_id, proj, title, body = _extract_agy_doc(path)
+            elif source == "codex":
+                doc_id, proj, title, body = _extract_codex_doc(path)
+            else:
+                doc_id, proj, title, body = _extract_pi_or_claude_doc(path, source)
+
+            if prev is not None:
+                con.execute("DELETE FROM docs_fts WHERE path = ?", (p_str,))
+            con.execute(
+                "INSERT OR REPLACE INTO files_meta(path, source, doc_id, project, title, mtime, size) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (p_str, source, doc_id, proj, title, st.st_mtime, st.st_size),
+            )
+            if body.strip():
+                con.execute(
+                    "INSERT INTO docs_fts(path, source, doc_id, project, title, body) VALUES (?, ?, ?, ?, ?, ?)",
+                    (p_str, source, doc_id, proj, title, body),
+                )
+            updated += 1
+
+        stale = set(existing.keys()) - seen_paths
+        for sp in stale:
+            con.execute("DELETE FROM files_meta WHERE path = ?", (sp,))
+            con.execute("DELETE FROM docs_fts WHERE path = ?", (sp,))
+
+    counts = dict(con.execute("SELECT source, count(*) FROM files_meta GROUP BY source").fetchall())
+    con.close()
+    try:
+        STAMP_PATH.touch()
+    except OSError:
+        pass
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    stats = {
+        "db_path": str(DB_PATH),
+        "updated": updated,
+        "skipped": skipped,
+        "removed": len(stale),
+        "counts": counts,
+        "total_docs": sum(counts.values()),
+        "elapsed_ms": round(elapsed_ms, 1),
+    }
+    if not quiet:
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+    return stats
+
+
+def _extract_snippet(body: str, pattern: re.Pattern[str], ctx: int = 120, max_hits: int = 2) -> list[str]:
+    snippets: list[str] = []
+    for m in pattern.finditer(body):
+        s = max(0, m.start() - ctx)
+        e = min(len(body), m.end() + ctx)
+        snip = body[s:e].replace("\n", " ").strip()
+        if s > 0:
+            snip = "…" + snip
+        if e < len(body):
+            snip = snip + "…"
+        snippets.append(snip)
+        if len(snippets) >= max_hits:
+            break
+    return snippets
+
+
+def search_cross(
+    query: str,
+    *,
+    source: str = "all",
+    project: str = "",
+    regex: bool = False,
+    case_sensitive: bool = False,
+    context_chars: int = 120,
+    max_per_doc: int = 2,
+    limit: int = 25,
+    as_json: bool = False,
+) -> int:
+    t0 = time.perf_counter()
+    sync_stats = sync_index(rebuild=False, quiet=True)
+    con = _connect_db()
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    pat_str = query if regex else re.escape(query)
+    try:
+        pat = re.compile(pat_str, flags)
+    except re.error as exc:
+        print(f"Invalid regex '{query}': {exc}", file=sys.stderr)
+        return 2
+
+    where_clauses: list[str] = []
+    params: list[Any] = []
+
+    if not regex and len(query.strip()) >= 3:
+        escaped_q = '"' + query.strip().replace('"', '""') + '"'
+        where_clauses.append("docs_fts MATCH ?")
+        params.append(escaped_q)
+    elif not regex and query.strip():
+        where_clauses.append("(body LIKE ? OR title LIKE ?)")
+        like_q = f"%{query.strip()}%"
+        params.extend([like_q, like_q])
+
+    if source and source != "all":
+        srcs = [s.strip() for s in source.split(",") if s.strip()]
+        placeholders = ",".join("?" for _ in srcs)
+        where_clauses.append(f"docs_fts.source IN ({placeholders})")
+        params.extend(srcs)
+
+    if project and project not in ("current", "outside"):
+        where_clauses.append("(docs_fts.project LIKE ? OR docs_fts.path LIKE ?)")
+        params.extend([f"%{project}%", f"%{project}%"])
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    sql = f"""
+        SELECT docs_fts.path, docs_fts.source, docs_fts.doc_id, docs_fts.project,
+               docs_fts.title, docs_fts.body, files_meta.mtime
+        FROM docs_fts
+        JOIN files_meta ON files_meta.path = docs_fts.path
+        {where_sql}
+    """
+    rows = con.execute(sql, params).fetchall()
+    con.close()
+
+    hits: list[dict[str, Any]] = []
+    for path_s, src, doc_id, proj, title, body, mtime in rows:
+        combined = f"{title}\n{body}"
+        snips = _extract_snippet(combined, pat, ctx=context_chars, max_hits=max(1, max_per_doc))
+        if not snips:
+            continue
+        hits.append(
+            {
+                "source": src,
+                "doc_id": doc_id,
+                "short_id": doc_id[:12] if len(doc_id) > 16 and "/" not in doc_id else doc_id,
+                "project": proj,
+                "title": title,
+                "path": path_s,
+                "mtime": mtime,
+                "updated": dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"),
+                "snippets": snips,
+            }
+        )
+
+    # Sort: distilled memory & ADR first, then newest mtime first
+    hits.sort(key=lambda h: (SOURCE_PRIORITY.get(h["source"], 9), -h["mtime"]))
+    total_hits = len(hits)
+    if limit > 0:
+        hits = hits[:limit]
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "query": query,
+                    "source": source,
+                    "total_matched_docs": total_hits,
+                    "elapsed_ms": round(elapsed_ms, 1),
+                    "index_total_docs": sync_stats["total_docs"],
+                    "results": hits,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    print(
+        f"xmem search '{query}' (source={source}, matched={total_hits}/{sync_stats['total_docs']} docs, {elapsed_ms:.1f}ms):"
+    )
+    if not hits:
+        print("  (no matches across indexed memories, ADRs, or sessions)")
+        return 0
+
+    for idx, h in enumerate(hits, 1):
+        proj_tag = f" [{h['project']}]" if h["project"] else ""
+        ref = f"{h['source']}:{h['doc_id'][:8]}" if h["source"] in ("agy", "codex", "pi", "claude") else f"{h['source']}:{h['doc_id']}"
+        print(f"{idx:>2d}. [{ref}]{proj_tag} ({h['updated']}) {h['title']}")
+        if h["source"] in ("memory", "adr"):
+            print(f"    file: {h['path']}")
+        for sn in h["snippets"]:
+            print(f"    > {sn}")
+    return 0
+
+
+def read_cross(target: str, *, max_chars: int = 40_000, no_tools: bool = False, as_json: bool = False) -> Optional[int]:
+    """Read non-AGY session or memory/ADR document by `<source>:<id>` or bare UUID prefix.
+    Returns exit code if matched, or None if not found in cross sources.
+    """
+    sync_index(rebuild=False, quiet=True)
+    src_filter = ""
+    key = target.strip()
+    if ":" in key:
+        pfx, rest = key.split(":", 1)
+        if pfx in ("codex", "pi", "claude", "memory", "adr"):
+            src_filter = pfx
+            key = rest.strip()
+
+    con = _connect_db()
+    if src_filter:
+        rows = con.execute(
+            "SELECT path, source, doc_id, project, title, mtime FROM files_meta WHERE source = ? AND (doc_id LIKE ? OR path LIKE ?) ORDER BY mtime DESC LIMIT 5",
+            (src_filter, f"%{key}%", f"%{key}%"),
+        ).fetchall()
+    else:
+        rows = con.execute(
+            "SELECT path, source, doc_id, project, title, mtime FROM files_meta WHERE source != 'agy' AND (doc_id LIKE ? OR path LIKE ?) ORDER BY mtime DESC LIMIT 5",
+            (f"{key}%", f"%{key}%"),
+        ).fetchall()
+    con.close()
+
+    if not rows:
+        return None
+
+    path_s, src, doc_id, proj, title, mtime = rows[0]
+    p = Path(path_s)
+    if not p.exists():
+        return None
+
+    if src in ("memory", "adr"):
+        text = p.read_text(encoding="utf-8", errors="replace")
+    elif src == "codex":
+        _, _, _, text = _extract_codex_doc(p)
+    else:
+        _, _, _, text = _extract_pi_or_claude_doc(p, src)
+
+    if no_tools:
+        text = "\n".join(l for l in text.splitlines() if not l.startswith("[TOOL:"))
+    if max_chars > 0 and len(text) > max_chars:
+        half = max_chars // 2
+        text = text[:half] + f"\n\n... [truncated {len(text) - max_chars} middle chars] ...\n\n" + text[-half:]
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "source": src,
+                    "id": doc_id,
+                    "project": proj,
+                    "title": title,
+                    "path": path_s,
+                    "output_chars": len(text),
+                    "content": text,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    header = f"<xmem_doc source=\"{src}\" id=\"{doc_id}\" project=\"{proj}\" path=\"{path_s}\">\n"
+    footer = "\n</xmem_doc>\n"
+    sys.stdout.write(header + text + footer)
+    return 0
+
+
+def cmd_memo_add(title: str, body: str, *, project: str = "", tag: str = "ops") -> int:
+    SHARED_MEMO_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not SHARED_MEMO_PATH.exists():
+        SHARED_MEMO_PATH.write_text("# 跨端共享确定性记忆库 (xmem)\n\n", encoding="utf-8")
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    proj_part = f" | project={project}" if project else ""
+    entry = f"\n## [{now}] [{tag}]{proj_part} {title.strip()}\n\n{body.strip()}\n"
+    with open(SHARED_MEMO_PATH, "a", encoding="utf-8") as f:
+        f.write(entry)
+    sync_index(rebuild=False, quiet=True, force=True)
+    print(f"Recorded memo into {SHARED_MEMO_PATH} and updated FTS5 index.")
+    return 0
+
+
+def cmd_memo_list(limit: int = 20) -> int:
+    if not SHARED_MEMO_PATH.exists():
+        print("(no shared memos recorded yet)")
+        return 0
+    txt = SHARED_MEMO_PATH.read_text(encoding="utf-8", errors="replace")
+    blocks = [b.strip() for b in re.split(r"(?m)^## ", txt) if b.strip() and not b.startswith("# ")]
+    print(f"Shared Memos ({min(limit, len(blocks))}/{len(blocks)} from {SHARED_MEMO_PATH}):")
+    for b in reversed(blocks[-limit:]):
+        first = b.splitlines()[0]
+        rest = " ".join(l.strip() for l in b.splitlines()[1:] if l.strip())[:160]
+        print(f"  - {first}")
+        if rest:
+            print(f"    {rest}")
+    return 0

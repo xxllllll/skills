@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+import xmem_cross
+
 DEFAULT_APP_DATA_DIR = Path.home() / ".gemini" / "antigravity"
 SKIP_UI_TOOLS = frozenset({"update_focus", "update_steps"})
 NOISE_CMD_ARGS = frozenset(
@@ -1245,7 +1247,7 @@ def resolve_project_id(
     if len(sub) > 1:
         raise ValueError(f"Ambiguous project match '{project_arg}': {', '.join(sub)}")
     raise ValueError(
-        f"Project not found for '{project_arg}'. Run 'conv-digest projects' to list available projects."
+        f"Project not found for '{project_arg}'. Run 'xmem projects' to list available projects."
     )
 
 
@@ -1781,14 +1783,27 @@ def _opts_from_args(args: argparse.Namespace) -> DigestOptions:
 
 
 def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
+    tgt = (args.target or "current").strip()
+    if any(tgt.startswith(pfx) for pfx in ("codex:", "pi:", "claude:", "memory:", "adr:")):
+        rc = xmem_cross.read_cross(tgt, max_chars=args.max_chars or 40_000, no_tools=args.no_tools, as_json=bool(args.json or args.format == "json"))
+        if rc is not None:
+            return rc
+        raise ValueError(f"Target '{tgt}' not found in cross-agent index.")
+
     proj_id = resolve_project_id(client, args.project, all_projects=args.all_projects)
-    cid, meta = resolve_target(
-        client,
-        args.target,
-        all_projects=args.all_projects,
-        project_id=proj_id,
-        include_archived=True,
-    )
+    try:
+        cid, meta = resolve_target(
+            client,
+            args.target,
+            all_projects=args.all_projects,
+            project_id=proj_id,
+            include_archived=True,
+        )
+    except (ValueError, FileNotFoundError, RuntimeError):
+        rc = xmem_cross.read_cross(tgt, max_chars=args.max_chars or 40_000, no_tools=args.no_tools, as_json=bool(args.json or args.format == "json"))
+        if rc is not None:
+            return rc
+        raise
     opts = _opts_from_args(args)
     res = build_digest(client, cid, meta, opts)
     want_json = bool(args.json or args.format == "json")
@@ -1838,6 +1853,20 @@ def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
 
 
 def cmd_search(client: ConversationClient, args: argparse.Namespace) -> int:
+    src = getattr(args, "source", "all") or "all"
+    if not args.target and not args.since_checkpoint and not args.include_thinking and src != "agy-deep":
+        return xmem_cross.search_cross(
+            args.query,
+            source=src,
+            project=args.project,
+            regex=args.regex,
+            case_sensitive=args.case_sensitive,
+            context_chars=args.context,
+            max_per_doc=args.max_per_conv if args.max_per_conv > 0 else 3,
+            limit=getattr(args, "limit", 25),
+            as_json=args.json,
+        )
+
     proj_id = resolve_project_id(client, args.project, all_projects=args.all_projects)
     flags = 0 if args.case_sensitive else re.IGNORECASE
     pat_str = args.query if args.regex else re.escape(args.query)
@@ -2158,10 +2187,21 @@ def _add_digest_flags(p: argparse.ArgumentParser) -> None:
     )
 
 
+def cmd_index(_client: ConversationClient, args: argparse.Namespace) -> int:
+    xmem_cross.sync_index(rebuild=args.rebuild, quiet=False)
+    return 0
+
+
+def cmd_memo(_client: ConversationClient, args: argparse.Namespace) -> int:
+    if args.memo_action == "add":
+        return xmem_cross.cmd_memo_add(args.title, args.body, project=args.project, tag=args.tag)
+    return xmem_cross.cmd_memo_list(limit=args.limit)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="conv-digest",
-        description="Read, clean, search, inspect, and hand off Antigravity conversations with minimal tokens.",
+        prog="xmem",
+        description="Cross-agent memory, ADR & conversation FTS5 search, digest, and Antigravity handoff CLI.",
     )
     parser.add_argument(
         "--app-data-dir",
@@ -2204,13 +2244,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.set_defaults(func=cmd_read)
 
     # search
-    p_search = sub.add_parser("search", aliases=["grep", "find"], help="Full-text search in one conversation or a project.")
+    p_search = sub.add_parser("search", aliases=["grep", "find"], help="Millisecond FTS5 search across memories, ADRs, and AGY/Codex/Pi/Claude sessions.")
     p_search.add_argument("query", help="Search keyword or regex pattern.")
+    p_search.add_argument(
+        "--source",
+        default="all",
+        help="Comma-separated sources: all (default), memory, adr, agy, codex, pi, claude, or agy-deep.",
+    )
+    p_search.add_argument("-n", "--limit", type=int, default=25, help="Max matched documents to show (default: 25).")
     p_search.add_argument(
         "-t",
         "--target",
         default="",
-        help="Search only this conversation (current / index / UUID prefix / title). Omit to search entire project.",
+        help="Search only this AGY conversation (current / index / UUID prefix / title).",
     )
     _add_project_flags(p_search)
     p_search.add_argument("--include-archived", action="store_true", help="Include archived conversations.")
@@ -2275,6 +2321,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_hand.add_argument("-o", "--output", default="", help="With --dry-run, write full handoff prompt preview to file.")
     p_hand.add_argument("--json", action="store_true")
     p_hand.set_defaults(func=cmd_handoff)
+
+    # index
+    p_idx = sub.add_parser("index", aliases=["sync"], help="Sync or rebuild cross-agent SQLite FTS5 index.")
+    p_idx.add_argument("--rebuild", action="store_true", help="Drop and rebuild full FTS5 database.")
+    p_idx.add_argument("--stats", action="store_true", help="Print index statistics.")
+    p_idx.set_defaults(func=cmd_index)
+
+    # memo
+    p_memo = sub.add_parser("memo", help="Record or list cross-agent deterministic memos.")
+    memo_sub = p_memo.add_subparsers(dest="memo_action", required=True)
+    p_madd = memo_sub.add_parser("add", help="Append a deterministic pitfall/decision/ops memo.")
+    p_madd.add_argument("title", help="Short memo title.")
+    p_madd.add_argument("body", help="Deterministic conclusion / rule / command.")
+    p_madd.add_argument("--project", default="", help="Associated project name.")
+    p_madd.add_argument("--tag", default="ops", help="Category tag (pitfall|decision|ops|env).")
+    p_mlist = memo_sub.add_parser("list", aliases=["ls"], help="List recorded shared memos.")
+    p_mlist.add_argument("-n", "--limit", type=int, default=20)
+    p_memo.set_defaults(func=cmd_memo)
 
     return parser
 

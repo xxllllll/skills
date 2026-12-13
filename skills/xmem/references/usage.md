@@ -1,4 +1,4 @@
-# `conv-digest` 完整参考
+# `xmem` 完整参考
 
 ## 工作原理
 
@@ -143,6 +143,6 @@
 
 ## 常见排错
 
-- **`ANTIGRAVITY_CONVERSATION_ID is not set`**：在普通终端运行且省略了 `target` 时出现；先运行 `scripts/conv-digest list` 查出序号或 UUID 前缀，再显式传入 `target`。若在 Antigravity 会话内出现此提示或意外进入 `offline-brain`，检查是否误通过常驻 MCP shell 进程执行，改用原生 `run_command` 即可。
+- **`ANTIGRAVITY_CONVERSATION_ID is not set`**：在普通终端运行且省略了 `target` 时出现；先运行 `xmem list` 查出序号或 UUID 前缀，再显式传入 `target`。若在 Antigravity 会话内出现此提示或意外进入 `offline-brain`，检查是否误通过常驻 MCP shell 进程执行，改用原生 `run_command` 即可。
 - **`ConversationService unavailable`**：`projects`、`handoff` 与 `--project` 需要本机 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN` 环境变量，请在 Antigravity 会话内执行。
 - **`pbcopy exited with code ...`**：`--copy` 仅支持 macOS；其他平台请改用 `-o <file>` 或管道转发。
