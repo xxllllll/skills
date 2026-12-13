@@ -102,6 +102,25 @@ def _read_bounded_lines(path: Path, head_bytes: int = 320_000, tail_bytes: int =
         return []
 
 
+def _extract_session_uuid(path: Path) -> str:
+    in_name = RE_UUID_TAIL.findall(path.name)
+    if in_name:
+        return in_name[-1].lower()
+    in_path = RE_UUID_TAIL.findall(str(path))
+    if in_path:
+        return in_path[-1].lower()
+    return path.stem
+
+
+def _xml_attr_cross(val: str) -> str:
+    s = (val or "").replace("\r\n", " ").replace("\n", " ").strip()
+    return s.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _escape_like(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _extract_markdown_doc(path: Path, source: str) -> tuple[str, str, str, str]:
     try:
         raw = path.read_bytes()[:262_144].decode("utf-8", errors="replace")
@@ -120,20 +139,55 @@ def _extract_markdown_doc(path: Path, source: str) -> tuple[str, str, str, str]:
         if s.startswith("#"):
             title = s.lstrip("#").strip()[:100] or path.name
             break
-    doc_id = f"{path.parent.name}/{path.name}" if source == "adr" else path.stem
+    if source == "adr":
+        try:
+            doc_id = str(path.relative_to(CODE_ROOT))
+        except ValueError:
+            doc_id = f"{path.parent.name}/{path.name}"
+    else:
+        doc_id = f"{proj}/{path.stem}" if (proj and "projects-memory" in str(path)) else path.stem
     return doc_id, proj, title, raw
+
+
+def _trim_chunks_head_tail(chunks: list[str], budget: int) -> str:
+    if budget <= 0:
+        return "\n".join(chunks)
+    total = sum(len(c) + 1 for c in chunks)
+    if total <= budget:
+        return "\n".join(chunks)
+    half = budget // 2
+    head: list[str] = []
+    h_used = 0
+    for c in chunks:
+        if h_used + len(c) > half and head:
+            break
+        head.append(c)
+        h_used += len(c) + 1
+    tail: list[str] = []
+    t_used = 0
+    for c in reversed(chunks[len(head) :]):
+        if t_used + len(c) > half and tail:
+            break
+        tail.append(c)
+        t_used += len(c) + 1
+    tail.reverse()
+    omitted = max(0, len(chunks) - len(head) - len(tail))
+    mid_note = [f"... [omitted {omitted} middle messages] ..."] if omitted else []
+    return "\n".join(head + mid_note + tail)
 
 
 def _extract_agy_doc(path: Path, *, full_scan: bool = False, budget: int = 140_000) -> tuple[str, str, str, str]:
     # path: ~/.gemini/{antigravity,antigravity-cli}/brain/<cid>/.system_generated/logs/transcript.jsonl
     cid = path.parts[-4]
-    lines = (
-        _read_bounded_lines(path, head_bytes=16_000_000, tail_bytes=16_000_000)
-        if full_scan
-        else _read_bounded_lines(path, head_bytes=300_000, tail_bytes=500_000)
-    )
-    msg_cap = 24_000 if full_scan else 4_000
-    sum_cap = 32_000 if full_scan else 8_000
+    if full_scan:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+    else:
+        lines = _read_bounded_lines(path, head_bytes=300_000, tail_bytes=500_000)
+    msg_cap = 0 if (full_scan and budget <= 0) else (32_000 if full_scan else 4_000)
+    sum_cap = 0 if (full_scan and budget <= 0) else (48_000 if full_scan else 8_000)
     proj = ""
     title = ""
     chunks: list[str] = []
@@ -157,17 +211,17 @@ def _extract_agy_doc(path: Path, *, full_scan: bool = False, budget: int = 140_0
             if txt and not title:
                 title = txt.splitlines()[0][:90]
             if txt:
-                seg = f"[USER] {txt[:msg_cap]}"
+                seg = f"[USER] {txt[:msg_cap] if msg_cap > 0 else txt}"
                 chunks.append(seg)
                 used += len(seg)
         elif stype == "CHECKPOINT":
-            seg = f"[SUMMARY] {content[:sum_cap]}"
+            seg = f"[SUMMARY] {content[:sum_cap] if sum_cap > 0 else content}"
             chunks.append(seg)
             used += len(seg)
         elif stype == "PLANNER_RESPONSE":
             vis = content.strip()
             if vis:
-                seg = f"[ASSISTANT] {vis[:msg_cap]}"
+                seg = f"[ASSISTANT] {vis[:msg_cap] if msg_cap > 0 else vis}"
                 chunks.append(seg)
                 used += len(seg)
             for tc in (obj.get("tool_calls") or [])[:6]:
@@ -177,12 +231,13 @@ def _extract_agy_doc(path: Path, *, full_scan: bool = False, budget: int = 140_0
                 args = tc.get("args") or {}
                 cmd = args.get("CommandLine") or args.get("Path") or ""
                 if cmd:
-                    seg = f"[TOOL:{tname}] {str(cmd)[:300]}"
+                    flat_cmd = " ".join(str(cmd).splitlines())[:300]
+                    seg = f"[TOOL:{tname}] {flat_cmd}"
                     chunks.append(seg)
                     used += len(seg)
-        if used >= budget:
+        if not full_scan and budget > 0 and used >= budget:
             break
-    return cid, proj, (title or f"AGY {cid[:8]}"), "\n".join(chunks)
+    return cid, proj, (title or f"AGY {cid[:8]}"), _trim_chunks_head_tail(chunks, budget)
 
 
 def _extract_text_from_msg_content(content: Any) -> str:
@@ -203,14 +258,15 @@ def _extract_text_from_msg_content(content: Any) -> str:
 
 
 def _extract_codex_doc(path: Path, *, full_scan: bool = False, budget: int = 120_000) -> tuple[str, str, str, str]:
-    m = RE_UUID_TAIL.search(path.name)
-    cid = m.group(1) if m else path.stem
-    lines = (
-        _read_bounded_lines(path, head_bytes=16_000_000, tail_bytes=16_000_000)
-        if full_scan
-        else _read_bounded_lines(path, head_bytes=260_000, tail_bytes=420_000)
-    )
-    msg_cap = 24_000 if full_scan else 4_000
+    cid = _extract_session_uuid(path)
+    if full_scan:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+    else:
+        lines = _read_bounded_lines(path, head_bytes=260_000, tail_bytes=420_000)
+    msg_cap = 0 if (full_scan and budget <= 0) else (32_000 if full_scan else 4_000)
     proj = ""
     title = ""
     chunks: list[str] = []
@@ -255,23 +311,24 @@ def _extract_codex_doc(path: Path, *, full_scan: bool = False, budget: int = 120
                 title = s.splitlines()[0][:90]
             if not s.startswith("<environment_context"):
                 tag = (role or "NOTE").upper()
-                seg = f"[{tag}] {s[:msg_cap]}"
+                seg = f"[{tag}] {s[:msg_cap] if msg_cap > 0 else s}"
                 chunks.append(seg)
                 used += len(seg)
-        if used >= budget:
+        if not full_scan and budget > 0 and used >= budget:
             break
-    return cid, proj, (title or f"Codex {cid[:8]}"), "\n".join(chunks)
+    return cid, proj, (title or f"Codex {cid[:8]}"), _trim_chunks_head_tail(chunks, budget)
 
 
 def _extract_pi_or_claude_doc(path: Path, source: str, *, full_scan: bool = False, budget: int = 110_000) -> tuple[str, str, str, str]:
-    m = RE_UUID_TAIL.search(path.name)
-    cid = m.group(1) if m else path.stem
-    lines = (
-        _read_bounded_lines(path, head_bytes=16_000_000, tail_bytes=16_000_000)
-        if full_scan
-        else _read_bounded_lines(path, head_bytes=220_000, tail_bytes=360_000)
-    )
-    msg_cap = 20_000 if full_scan else 3_500
+    cid = _extract_session_uuid(path)
+    if full_scan:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+    else:
+        lines = _read_bounded_lines(path, head_bytes=220_000, tail_bytes=360_000)
+    msg_cap = 0 if (full_scan and budget <= 0) else (24_000 if full_scan else 3_500)
     proj = _infer_project_from_path(str(path))
     title = ""
     chunks: list[str] = []
@@ -294,12 +351,12 @@ def _extract_pi_or_claude_doc(path: Path, source: str, *, full_scan: bool = Fals
             s = txt.strip()
             if role in ("user", "human") and not title:
                 title = s.splitlines()[0][:90]
-            seg = f"[{role.upper()}] {s[:msg_cap]}"
+            seg = f"[{role.upper()}] {s[:msg_cap] if msg_cap > 0 else s}"
             chunks.append(seg)
             used += len(seg)
-        if used >= budget:
+        if not full_scan and budget > 0 and used >= budget:
             break
-    return cid, proj, (title or f"{source} {cid[:8]}"), "\n".join(chunks)
+    return cid, proj, (title or f"{source} {cid[:8]}"), _trim_chunks_head_tail(chunks, budget)
 
 
 def _discover_sources() -> list[tuple[Path, str]]:
@@ -621,27 +678,55 @@ def search_cross(
     return 0
 
 
-def _query_cross_meta(src_filter: str, key: str, *, id_only: bool = False) -> list[tuple[Any, ...]]:
+def _query_cross_meta(
+    src_filter: str,
+    key: str,
+    *,
+    id_only: bool = False,
+    project: str = "",
+) -> list[tuple[Any, ...]]:
     con = _connect_db()
+    esc = _escape_like(key)
+    proj_clause = ""
+    proj_params: list[str] = []
+    if project and project not in ("current", "outside"):
+        ep = _escape_like(project)
+        proj_clause = " AND (project LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\')"
+        proj_params = [f"%{ep}%", f"%{ep}%"]
     try:
+        # 1. Exact doc_id match always wins
+        if src_filter:
+            exact = con.execute(
+                f"SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE source = ? AND LOWER(doc_id) = LOWER(?){proj_clause} ORDER BY mtime DESC LIMIT 5",
+                [src_filter, key, *proj_params],
+            ).fetchall()
+        else:
+            exact = con.execute(
+                f"SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE LOWER(doc_id) = LOWER(?){proj_clause} ORDER BY mtime DESC LIMIT 5",
+                [key, *proj_params],
+            ).fetchall()
+        if exact:
+            return [exact[0]]
+
+        # 2. Escaped prefix / path match
         if src_filter:
             if id_only:
                 return con.execute(
-                    "SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE source = ? AND doc_id LIKE ? ORDER BY mtime DESC LIMIT 5",
-                    (src_filter, f"{key}%"),
+                    f"SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE source = ? AND doc_id LIKE ? ESCAPE '\\'{proj_clause} ORDER BY mtime DESC LIMIT 10",
+                    [src_filter, f"{esc}%", *proj_params],
                 ).fetchall()
             return con.execute(
-                "SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE source = ? AND (doc_id LIKE ? OR path LIKE ?) ORDER BY mtime DESC LIMIT 5",
-                (src_filter, f"%{key}%", f"%{key}%"),
+                f"SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE source = ? AND (doc_id LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\'){proj_clause} ORDER BY mtime DESC LIMIT 10",
+                [src_filter, f"%{esc}%", f"%{esc}%", *proj_params],
             ).fetchall()
         if id_only:
             return con.execute(
-                "SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE doc_id LIKE ? ORDER BY mtime DESC LIMIT 5",
-                (f"{key}%",),
+                f"SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE doc_id LIKE ? ESCAPE '\\'{proj_clause} ORDER BY mtime DESC LIMIT 10",
+                [f"{esc}%", *proj_params],
             ).fetchall()
         return con.execute(
-            "SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE doc_id LIKE ? OR path LIKE ? ORDER BY mtime DESC LIMIT 5",
-            (f"{key}%", f"%{key}%"),
+            f"SELECT path, source, doc_id, project, title, mtime, size FROM files_meta WHERE (doc_id LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\'){proj_clause} ORDER BY mtime DESC LIMIT 10",
+            [f"{esc}%", f"%{esc}%", *proj_params],
         ).fetchall()
     finally:
         con.close()
@@ -653,6 +738,7 @@ def resolve_cross_doc(
     max_chars: int = 40_000,
     no_tools: bool = False,
     id_only: bool = False,
+    project: str = "",
 ) -> Optional[dict[str, Any]]:
     """Resolve and extract an indexed session or memory/ADR document."""
     sync_stats = sync_index(rebuild=False, quiet=True)
@@ -666,20 +752,31 @@ def resolve_cross_doc(
     if not key:
         return None
 
-    rows = _query_cross_meta(src_filter, key, id_only=id_only)
+    rows = _query_cross_meta(src_filter, key, id_only=id_only, project=project)
     if not rows and sync_stats.get("cached_ttl"):
         sync_index(rebuild=False, quiet=True, force=True)
-        rows = _query_cross_meta(src_filter, key, id_only=id_only)
+        rows = _query_cross_meta(src_filter, key, id_only=id_only, project=project)
 
     if not rows:
         return None
 
-    path_s, src, doc_id, proj, title, _mtime, raw_size = rows[0]
+    distinct_docs = []
+    seen_ids: set[tuple[str, str]] = set()
+    for r in rows:
+        sig = (str(r[1]), str(r[2]))
+        if sig not in seen_ids:
+            seen_ids.add(sig)
+            distinct_docs.append(r)
+    if len(distinct_docs) > 1:
+        cands = ", ".join(f"{r[1]}:{str(r[2])[:16]}" for r in distinct_docs[:5])
+        raise ValueError(f"Ambiguous cross-agent target '{target}' matches {len(distinct_docs)} docs: {cands}")
+
+    path_s, src, doc_id, proj, title, _mtime, raw_size = distinct_docs[0]
     p = Path(path_s)
     if not p.exists():
         return None
 
-    scan_budget = max(240_000, (max_chars * 2) if max_chars > 0 else 600_000)
+    scan_budget = 0 if max_chars <= 0 else max(240_000, max_chars * 2)
     if src in ("memory", "adr"):
         text = p.read_text(encoding="utf-8", errors="replace")
     elif src == "agy":
@@ -695,8 +792,13 @@ def resolve_cross_doc(
         half = max_chars // 2
         text = text[:half] + f"\n\n... [truncated {len(text) - max_chars} middle chars] ...\n\n" + text[-half:]
 
-    header = f'<xmem_doc source="{src}" id="{doc_id}" project="{proj}" path="{path_s}">\n'
+    safe_xml_body = re.sub(r"</(xmem_doc\s*)>", r"<\/\1>", text, flags=re.IGNORECASE)
+    header = (
+        f'<xmem_doc source="{_xml_attr_cross(src)}" id="{_xml_attr_cross(doc_id)}" '
+        f'project="{_xml_attr_cross(proj)}" path="{_xml_attr_cross(path_s)}">\n'
+    )
     footer = "\n</xmem_doc>\n"
+    md_header = f"# [{src}:{doc_id}] {title}\n- project: `{proj or '-'}`\n- path: `{path_s}`\n\n"
     return {
         "source": src,
         "id": doc_id,
@@ -706,7 +808,8 @@ def resolve_cross_doc(
         "raw_bytes": int(raw_size or 0),
         "output_chars": len(text),
         "content": text,
-        "xml": header + text + footer,
+        "xml": header + safe_xml_body + footer,
+        "md": md_header + text + "\n",
     }
 
 

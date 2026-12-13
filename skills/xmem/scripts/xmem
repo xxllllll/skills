@@ -1251,6 +1251,10 @@ def resolve_project_id(
     )
 
 
+class TargetNotFoundError(FileNotFoundError):
+    """Raised when an Antigravity conversation target does not exist locally or via API."""
+
+
 def resolve_target(
     client: ConversationClient,
     target: Optional[str],
@@ -1261,6 +1265,7 @@ def resolve_target(
     allow_title_match: bool = True,
 ) -> tuple[str, Optional[dict[str, Any]]]:
     """Resolve target (None/current/self, list index, UUID/prefix, or title keyword) -> (cid, meta)."""
+    target = target.strip() if isinstance(target, str) else target
     if not target or target.lower() in ("current", "self", "."):
         cid = client.current_conversation_id
         if not cid:
@@ -1276,7 +1281,7 @@ def resolve_target(
         compact_path, full_path = client.transcript_paths(cid)
         if meta is not None or compact_path.is_file() or full_path.is_file():
             return cid, meta
-        raise FileNotFoundError(f"Antigravity conversation not found: '{target}'")
+        raise TargetNotFoundError(f"Antigravity conversation not found: '{target}'")
 
     convs, _ = client.list_conversations(
         all_projects=all_projects,
@@ -1316,9 +1321,11 @@ def resolve_target(
         if len(local_matches) == 1:
             cid = local_matches[0]
             return cid, client.get_conversation(cid)
+        if len(local_matches) > 1:
+            raise ValueError(f"Ambiguous local ID prefix '{target}': {', '.join(local_matches[:5])}")
 
     if not allow_title_match:
-        raise ValueError(f"Conversation ID not found for target: '{target}'")
+        raise TargetNotFoundError(f"Conversation ID not found for target: '{target}'")
 
     # Title / summary substring match (case-insensitive)
     title_matches = [
@@ -1335,7 +1342,7 @@ def resolve_target(
             lines.append(f"  {i}. {c['id'][:8]} | {get_conv_title(c)}")
         raise ValueError("\n".join(lines))
 
-    raise ValueError(f"Conversation not found for target: '{target}'")
+    raise TargetNotFoundError(f"Conversation not found for target: '{target}'")
 
 
 # ---------------------------------------------------------------------------
@@ -1785,7 +1792,7 @@ def _opts_from_args(args: argparse.Namespace) -> DigestOptions:
         include_system=args.include_system,
         include_ui_tools=args.include_ui_tools,
         exclude_active_turn=not args.include_active_turn,
-        max_chars=args.max_chars,
+        max_chars=int(args.max_chars or 0),
         output_format=body_fmt,
     )
 
@@ -1798,6 +1805,8 @@ def _emit_cross_doc(doc: dict[str, Any], args: argparse.Namespace) -> int:
         payload = {k: doc[k] for k in ("source", "id", "project", "title", "path", "raw_bytes", "output_chars", "content") if k in doc}
         payload["est_tokens"] = estimate_tokens(out_chars)
         out_text = json.dumps(payload, ensure_ascii=False, indent=2)
+    elif args.format == "md":
+        out_text = doc.get("md") or doc["xml"]
     else:
         out_text = doc["xml"]
 
@@ -1826,20 +1835,28 @@ def _emit_cross_doc(doc: dict[str, Any], args: argparse.Namespace) -> int:
 
 def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
     tgt = (args.target or "current").strip()
-    cross_max = args.max_chars if args.max_chars > 0 else 40_000
+    if args.max_chars is None:
+        cross_max = 0 if args.full else 40_000
+    else:
+        cross_max = max(0, int(args.max_chars))
+
     if any(tgt.startswith(pfx) for pfx in ("agy:", "codex:", "pi:", "claude:", "memory:", "adr:")):
-        doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools)
+        doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools, project=args.project)
         if doc is not None:
             return _emit_cross_doc(doc, args)
-        raise ValueError(f"Target '{tgt}' not found in cross-agent index.")
+        raise TargetNotFoundError(f"Target '{tgt}' not found in cross-agent index.")
 
-    proj_id = resolve_project_id(client, args.project, all_projects=args.all_projects)
     opts = _opts_from_args(args)
-    looks_hex_id = bool(re.fullmatch(r"[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]+)*", tgt))
+    is_full_uuid = bool(re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", tgt))
+    looks_hex_id = is_full_uuid or bool(re.fullmatch(r"[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]+)*", tgt))
+
+    def _resolve_agy_proj() -> Optional[str]:
+        return resolve_project_id(client, args.project, all_projects=args.all_projects)
 
     res = None
     if looks_hex_id:
         try:
+            proj_id = _resolve_agy_proj()
             cid, meta = resolve_target(
                 client,
                 tgt,
@@ -1849,23 +1866,44 @@ def cmd_read(client: ConversationClient, args: argparse.Namespace) -> int:
                 allow_title_match=False,
             )
             res = build_digest(client, cid, meta, opts)
-        except (ValueError, FileNotFoundError, RuntimeError):
-            doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools, id_only=True)
+        except (TargetNotFoundError, RuntimeError):
+            doc = xmem_cross.resolve_cross_doc(
+                tgt, max_chars=cross_max, no_tools=args.no_tools, id_only=True, project=args.project
+            )
             if doc is not None:
                 return _emit_cross_doc(doc, args)
+            if is_full_uuid:
+                raise TargetNotFoundError(f"UUID '{tgt}' not found in Antigravity or cross-agent index.")
+        except ValueError:
+            if not args.project:
+                raise
+            doc = xmem_cross.resolve_cross_doc(
+                tgt, max_chars=cross_max, no_tools=args.no_tools, id_only=True, project=args.project
+            )
+            if doc is not None:
+                return _emit_cross_doc(doc, args)
+            raise
 
     if res is None:
         try:
+            proj_id = _resolve_agy_proj()
             cid, meta = resolve_target(
                 client,
-                args.target,
+                tgt,
                 all_projects=args.all_projects,
                 project_id=proj_id,
                 include_archived=True,
             )
             res = build_digest(client, cid, meta, opts)
-        except (ValueError, FileNotFoundError, RuntimeError):
-            doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools)
+        except (TargetNotFoundError, RuntimeError):
+            doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools, project=args.project)
+            if doc is not None:
+                return _emit_cross_doc(doc, args)
+            raise
+        except ValueError:
+            if not args.project or tgt.lower() in ("current", "self", "."):
+                raise
+            doc = xmem_cross.resolve_cross_doc(tgt, max_chars=cross_max, no_tools=args.no_tools, project=args.project)
             if doc is not None:
                 return _emit_cross_doc(doc, args)
             raise
@@ -2238,7 +2276,7 @@ def _add_digest_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--max-chars",
         type=int,
-        default=0,
+        default=None,
         help="Optional total character budget cap for the final digest (0 = unlimited).",
     )
     p.add_argument(
