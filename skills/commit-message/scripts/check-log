@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 TYPES = "feat fix docs test refactor perf chore build ci style revert".split()
-STRUCT = re.compile(r"^(" + "|".join(TYPES) + r")\(([a-z0-9][a-z0-9._/-]*)\)!?: \S")
+STRUCT = re.compile(r"^(" + "|".join(TYPES) + r")(\([a-z0-9][a-z0-9._/-]*\))?!?: \S")
 VAGUE = re.compile(r"^(更新|修改|修复|优化|调整|测试|保存当前更改|1|\.|update|fix|changes?|misc|various|wip)\.?$", re.I)
 FILEY = re.compile(r"^(Update|Create|Delete|Add|Rename|Update and rename)\b")
 TICKET_HEAD = re.compile(r"^\[[A-Za-z][A-Za-z0-9]*-\d+\]")
@@ -56,7 +56,7 @@ def audit(root, limit, all_authors=False, author=None):
             if not STRUCT.match(subj):
                 st["struct"] += 1
                 bad.append("结构")
-            if len(subj) > 50:
+            if len(subj) > 72:
                 st["long"] += 1
                 bad.append(f"长度{len(subj)}")
             if VAGUE.match(subj.strip()):

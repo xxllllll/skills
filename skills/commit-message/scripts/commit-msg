@@ -1,10 +1,20 @@
 #!/bin/sh
-# commit-msg 校验：type(scope): 中文说明（≤50 字符）+ 必要的正文与 Refs。
-# 由 ~/.githooks/commit-msg 软链调用；规则见 references/rules.md
+# commit-msg 校验：type[(scope)]: 中文说明（≤72 字符）+ 必要的正文与 Refs。
+# 由 ~/.githooks/commit-msg 软链调用；对临时测试仓自动放行，并链式转发仓库本地 commit-msg。
 LC_ALL=en_US.UTF-8
 export LC_ALL
 
-# 拒绝时统一带上「改消息不绕过」——agent 一定看到这句，比 skill 正文更可靠
+top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+tmp_clean=${TMPDIR%/}
+case "$top" in
+  /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*) exit 0 ;;
+esac
+if [ -n "$tmp_clean" ]; then
+  case "$top" in
+    "$tmp_clean"/*) exit 0 ;;
+  esac
+fi
+
 deny() {
   printf '✗ %s\n  改消息，不要用 --no-verify 绕过\n' "$1" >&2
   exit 1
@@ -21,35 +31,41 @@ esac
 
 types='feat|fix|docs|test|refactor|perf|chore|build|ci|style|revert'
 
-if ! printf '%s\n' "$first" | grep -qE "^($types)\([a-z0-9][a-z0-9._/-]*\)!?: [^ ]"; then
+if ! printf '%s\n' "$first" | grep -qE "^($types)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^ ]"; then
   {
-    echo "✗ 标题格式不对，需要：type(scope): 中文说明"
+    echo "✗ 标题格式不对，需要：type(scope): 中文说明（全仓级改动可省 scope）"
     echo "  type   feat fix docs test refactor perf chore build ci style revert"
-    echo "  scope  必填、小写英文，取目录名或领域词，如 fix(proxy): 修正负缓存 TTL"
+    echo "  scope  小写英文，取目录名或领域词，如 fix(proxy): 修正负缓存 TTL"
     echo "  改消息，不要用 --no-verify 绕过"
   } >&2
   exit 1
 fi
 
 len=$(printf '%s' "$first" | wc -m | tr -d ' ')
-[ "$len" -le 50 ] || deny "标题 ${len} 字符，上限 50。枚举、文件名清单、并列项移进正文"
+[ "$len" -le 72 ] || deny "标题 ${len} 字符，上限 72（推荐 30–50）。枚举、文件名清单、并列项移进正文"
 
-desc=$(printf '%s' "$first" | sed -E 's/^[a-z]+\([^)]*\)!?:[[:space:]]*//')
+desc=$(printf '%s' "$first" | sed -E 's/^[a-z]+(\([^)]*\))?!?:[[:space:]]*//')
 case "$desc" in
   更新|更新。|修改|修改。|修复|修复。|优化|优化。|调整|调整。|测试|测试。|保存当前更改|1|.|\
   update|update\.|fix|fix\.|changes|change|misc|various|wip)
     deny "标题空泛：「${desc}」。写清改了什么、为什么" ;;
 esac
 
-body=$(tail -n +2 "$msgfile" | grep -v '^#' | sed '/^[[:space:]]*$/d')
+clean_msg=$(grep -v '^#' "$msgfile" || true)
+body=$(printf '%s\n' "$clean_msg" | tail -n +2 | sed '/^[[:space:]]*$/d')
 lines=$(git diff --cached --numstat 2>/dev/null | awk '{a+=$1; d+=$2} END{print a+d+0}')
 [ -n "$body" ] || [ "${lines:-0}" -le 100 ] ||
   deny "改动 ${lines} 行却没有正文。空一行后写为什么、影响面，用 - 列表"
 
-# 只认方括号工单号与 #issue；裸 SS-220 不匹配，避免 UTF-8 / AES-256 之类误判
-if grep -qE '(\[[A-Za-z][A-Za-z0-9]*-[0-9]+\]|#[0-9]+)' "$msgfile"; then
-  printf '%s\n' "$body" | grep -qE '^Refs:[[:space:]]*[^[:space:]]' ||
-    deny "提到工单或 issue，正文末尾必须写：Refs: <ID>"
+# 仅检查剥离 ^# 注释后的正文；排除十六进制色值（#000/#ff00aa）与 URL #fragment；标题已标 (#123) 不强迫重复写 Refs:
+if printf '%s\n' "$body" | grep -qE '(\[[A-Za-z][A-Za-z0-9]*-[0-9]+\]|(^|[[:space:](])#[1-9][0-9]*($|[^0-9A-Za-z_]))'; then
+  printf '%s\n' "$clean_msg" | grep -qE '(^Refs:[[:space:]]*[^[:space:]]|\(#[1-9][0-9]*\)|\[[A-Za-z][A-Za-z0-9]*-[0-9]+\])' ||
+    deny "正文提到工单或 issue，请在末尾写 Refs: <ID>（或在标题标注 (#ID)）"
+fi
+
+d=$(git rev-parse --git-common-dir 2>/dev/null || true)
+if [ -n "$d" ] && [ -x "$d/hooks/commit-msg" ] && [ ! "$d/hooks/commit-msg" -ef "$0" ]; then
+  exec "$d/hooks/commit-msg" "$@"
 fi
 
 exit 0

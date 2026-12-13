@@ -1,5 +1,9 @@
 #!/bin/sh
-# 设了 core.hooksPath 后 .git/hooks 会被整体忽略；这个转发器保住其它仓库自带的 pre-commit。
+# 设了 core.hooksPath 后 .git/hooks 会被整体忽略；转发器保住仓库自带的 pre-commit（跳过临时测试目录与自环）。
+top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+case "$top" in
+  /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*) exit 0 ;;
+esac
 d=$(git rev-parse --git-common-dir 2>/dev/null) || exit 0
-[ -x "$d/hooks/pre-commit" ] && exec "$d/hooks/pre-commit"
+[ -x "$d/hooks/pre-commit" ] && [ ! "$d/hooks/pre-commit" -ef "$0" ] && exec "$d/hooks/pre-commit" "$@"
 exit 0

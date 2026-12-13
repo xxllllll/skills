@@ -10,15 +10,15 @@ description: '写、改、审 git commit message 与提交信息时使用，涵�
 ## 标题
 
 ```
-type(scope): 中文说明（≤50 字符，句末不加句号）
+type(scope): 中文说明（推荐 30–50 字符，硬上限 72，句末不加句号）
 ```
 
 - `type` 只从十一个里选：`feat fix docs test refactor perf chore build ci style revert`
-- `scope` 必填，小写英文：取目录名或领域词（`proxy` `player` `cli` `dashboard` `auto`）
+- `scope` 小写英文：取目录名或领域词（`proxy` `player` `cli` `dashboard`）；全仓级改动（如初始导入、根目录配置）可省略 `(scope)`
 - 同一个东西不许有两个叫法，以先出现的为准
 - 中文写在冒号后；代码标识符、命令、版本号保留原文
 
-标题里出现「和 / 并 / 以及 / 同时 / and」就是该拆的信号，见 `references/rules.md`。
+互不依赖、可独立成立且能独立回滚的两件变更必须拆成多条提交（标题出现「和 / 并 / and」时复核是否混入了无关改动，而非机械按字禁词），见 `references/rules.md`。
 
 ## 正文
 
@@ -35,11 +35,11 @@ type(scope): 中文说明（≤50 字符，句末不加句号）
 
 ## Trailer
 
-有值时必填，放正文末尾：
+按需附在正文末尾（遵循目标仓库 `AGENTS.md` 约定）：
 
-- `Refs: <工单或 issue>` —— 消息里出现 `[ABC-123]` 或 `#123` 时必须补
-- `Verified: <实际跑过的命令>` —— 不要说「已测试」
-- `Co-authored-by: <agent>` —— agent 参与时署名
+- `Refs: <工单或 issue>` —— 正文提及 `[ABC-123]` 或 `#123` 且标题未标 `(#123)` 时补充
+- `Verified: <实际跑过的命令>` —— 记录关键验证命令（不空写「已测试」）
+- `Co-authored-by: <agent>` —— 仓库要求保留 Agent 协作署名时附带
 
 ## 边界
 

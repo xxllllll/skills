@@ -1,10 +1,18 @@
 #!/bin/sh
-# prepare-commit-msg：只在开编辑器时塞注释模板；git commit -m 一律不碰。
+# prepare-commit-msg：只在开编辑器时塞注释模板；git commit -m 与临时测试仓一律不碰，并转发本地 hook。
+top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+case "$top" in
+  /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*) exit 0 ;;
+esac
+d=$(git rev-parse --git-common-dir 2>/dev/null || true)
+if [ -n "$d" ] && [ -x "$d/hooks/prepare-commit-msg" ] && [ ! "$d/hooks/prepare-commit-msg" -ef "$0" ]; then
+  "$d/hooks/prepare-commit-msg" "$@" || exit $?
+fi
 [ -n "$2" ] && exit 0
 cat >> "$1" <<'EOF'
 
-# ---- type(scope): 中文说明，≤50 字符，句末不加句号 ----
+# ---- type(scope): 中文说明，推荐 30–50 字符（上限 72），句末不加句号 ----
 # 空一行写为什么 / 影响面 / 取舍，用 - 列表
-# Refs: <工单>   Verified: <跑过的命令>   Co-authored-by: <agent>
+# 按需附加：Refs: <工单>   Verified: <跑过的命令>   Co-authored-by: <agent>
 EOF
 exit 0
