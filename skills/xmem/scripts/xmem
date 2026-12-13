@@ -206,42 +206,59 @@ class ConversationClient:
             payload["tags"] = tags
         return self.rpc("CreateConversation", payload)
 
+    def _candidate_brain_dirs(self) -> list[Path]:
+        dirs = [self.app_data_dir / "brain"]
+        cli_brain = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        if self.app_data_dir == DEFAULT_APP_DATA_DIR and cli_brain not in dirs:
+            dirs.append(cli_brain)
+        return [d for d in dirs if d.is_dir()]
+
     def _scan_local_brain(self, limit: Optional[int] = None) -> list[dict[str, Any]]:
-        brain = self.app_data_dir / "brain"
-        if not brain.is_dir():
+        brain_dirs = self._candidate_brain_dirs()
+        if not brain_dirs:
             return []
         entries: list[tuple[float, dict[str, Any]]] = []
-        for child in brain.iterdir():
-            if not child.is_dir() or child.name.startswith("."):
-                continue
-            compact = child / ".system_generated" / "logs" / "transcript.jsonl"
-            if not compact.is_file():
-                continue
-            st = compact.stat()
-            mtime_iso = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-            entries.append(
-                (
-                    st.st_mtime,
-                    {
-                        "id": child.name,
-                        "metadata": {},
-                        "annotations": {},
-                        "state": {
-                            "summary": "",
-                            "runState": "RUN_STATE_UNKNOWN",
-                            "updateTime": mtime_iso,
-                        },
-                    },
+        seen_cids: set[str] = set()
+        for brain in brain_dirs:
+            for child in brain.iterdir():
+                if not child.is_dir() or child.name.startswith(".") or child.name in seen_cids:
+                    continue
+                compact = child / ".system_generated" / "logs" / "transcript.jsonl"
+                if not compact.is_file():
+                    continue
+                seen_cids.add(child.name)
+                st = compact.stat()
+                mtime_iso = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
                 )
-            )
+                entries.append(
+                    (
+                        st.st_mtime,
+                        {
+                            "id": child.name,
+                            "metadata": {},
+                            "annotations": {},
+                            "state": {
+                                "summary": "",
+                                "runState": "RUN_STATE_UNKNOWN",
+                                "updateTime": mtime_iso,
+                            },
+                        },
+                    )
+                )
         entries.sort(key=lambda pair: pair[0], reverse=True)
         convs = [c for _, c in entries]
         return convs[:limit] if limit is not None else convs
 
     def brain_dir(self, cid: str) -> Path:
-        return self.app_data_dir / "brain" / cid
+        primary = self.app_data_dir / "brain" / cid
+        if primary.exists():
+            return primary
+        for bdir in self._candidate_brain_dirs():
+            cand = bdir / cid
+            if cand.exists():
+                return cand
+        return primary
 
     def transcript_paths(self, cid: str) -> tuple[Path, Path]:
         logs = self.brain_dir(cid) / ".system_generated" / "logs"
@@ -502,14 +519,19 @@ def format_tool_call_xml(tc: dict[str, Any], max_arg_chars: int) -> str:
 
     if name == "edit_file":
         path = str(args.get("Path", ""))
-        tgt = str(args.get("Target", "")).strip()
-        rep = str(args.get("Replacement", "")).strip()
         cap = max(200, max_arg_chars // 2) if max_arg_chars > 0 else 0
         inner: list[str] = []
-        if tgt:
-            inner.append(_xml_block("target", truncate_head_tail(tgt, cap), extra_escape=("tool_call", "turn")))
-        if rep:
-            inner.append(_xml_block("replacement", truncate_head_tail(rep, cap), extra_escape=("tool_call", "turn")))
+        edits_list = args.get("Edits") if isinstance(args.get("Edits"), list) else []
+        pairs = (
+            [(str(e.get("Target", "")).strip(), str(e.get("Replacement", "")).strip()) for e in edits_list if isinstance(e, dict)]
+            if edits_list
+            else [(str(args.get("Target", "")).strip(), str(args.get("Replacement", "")).strip())]
+        )
+        for tgt, rep in pairs:
+            if tgt:
+                inner.append(_xml_block("target", truncate_head_tail(tgt, cap), extra_escape=("tool_call", "turn")))
+            if rep:
+                inner.append(_xml_block("replacement", truncate_head_tail(rep, cap), extra_escape=("tool_call", "turn")))
         if not inner:
             return f'<tool_call name="edit_file" path="{_xml_attr(path)}"/>'
         return _xml_block("tool_call", "\n".join(inner), {"name": name, "path": path}, extra_escape=("turn",))
@@ -565,17 +587,22 @@ def format_tool_call(tc: dict[str, Any], max_arg_chars: int) -> str:
         path = args.get("Path", "")
         parts = [f"---------- [TOOL CALL: {name}] ----------", f"path: `{path}`"]
         if name == "edit_file":
-            tgt = str(args.get("Target", "")).strip()
-            rep = str(args.get("Replacement", "")).strip()
             cap = max(200, max_arg_chars // 2) if max_arg_chars > 0 else 0
-            if tgt:
-                t_disp = truncate_head_tail(tgt, cap)
-                f_t = _md_fence(t_disp)
-                parts.append(f"target:\n{f_t}\n{t_disp}\n{f_t}")
-            if rep:
-                r_disp = truncate_head_tail(rep, cap)
-                f_r = _md_fence(r_disp)
-                parts.append(f"replacement:\n{f_r}\n{r_disp}\n{f_r}")
+            edits_list = args.get("Edits") if isinstance(args.get("Edits"), list) else []
+            pairs = (
+                [(str(e.get("Target", "")).strip(), str(e.get("Replacement", "")).strip()) for e in edits_list if isinstance(e, dict)]
+                if edits_list
+                else [(str(args.get("Target", "")).strip(), str(args.get("Replacement", "")).strip())]
+            )
+            for tgt, rep in pairs:
+                if tgt:
+                    t_disp = truncate_head_tail(tgt, cap)
+                    f_t = _md_fence(t_disp)
+                    parts.append(f"target:\n{f_t}\n{t_disp}\n{f_t}")
+                if rep:
+                    r_disp = truncate_head_tail(rep, cap)
+                    f_r = _md_fence(r_disp)
+                    parts.append(f"replacement:\n{f_r}\n{r_disp}\n{f_r}")
         else:
             content = str(args.get("Content", ""))
             flags = [k for k in ("Overwrite", "Append") if args.get(k)]
@@ -984,11 +1011,6 @@ class DigestResult:
     output_chars: int
     checkpoint_generated_at: str = ""
     artifacts: list[tuple[str, str]] = field(default_factory=list)
-
-    @property
-    def markdown(self) -> str:
-        """Backward-compatible alias for rendered text."""
-        return self.text
 
 
 def estimate_tokens(chars: int) -> int:
@@ -2435,7 +2457,6 @@ def build_parser() -> argparse.ArgumentParser:
     # index
     p_idx = sub.add_parser("index", aliases=["sync"], help="Sync or rebuild cross-agent SQLite FTS5 index.")
     p_idx.add_argument("--rebuild", action="store_true", help="Drop and rebuild full FTS5 database.")
-    p_idx.add_argument("--stats", action="store_true", help="Print index statistics.")
     p_idx.set_defaults(func=cmd_index)
 
     # memo

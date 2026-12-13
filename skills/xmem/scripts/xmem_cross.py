@@ -40,6 +40,7 @@ RE_UUID_TAIL = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 RE_CODE_REPO = re.compile(r"/Volumes/Other/[Cc]ode/([A-Za-z0-9._-]+)")
 SKIP_CODE_DIRS = {".git", "node_modules", "target", ".next", "dist", "build", "third_party", "__pycache__", ".venv"}
 RESERVED_NON_REPO_TAGS = {"global", "homelab", "homelab-scripts", "system", "code", "other"}
+VALID_CROSS_SOURCES = frozenset({"all", "memo", "adr", "memory", "vault", "rollout", "agy", "codex", "pi", "claude"})
 
 _KNOWN_REPOS_CACHE: Optional[list[str]] = None
 
@@ -395,6 +396,12 @@ def _extract_agy_doc(path: Path, *, full_scan: bool = False, budget: int = 140_0
                     continue
                 args = tc.get("args") or {}
                 cmd = args.get("CommandLine") or args.get("Path") or args.get("cwd") or ""
+                if not cmd and tname in ("mcp_agy-fast_fast_apply_edits", "apply_edits"):
+                    epaths = [str(e.get("path")) for e in (args.get("edits") or []) if isinstance(e, dict) and e.get("path")]
+                    cmd = " ".join(epaths)
+                elif not cmd and tname in ("mcp_agy-fast_fast_batch_search", "batch_search"):
+                    qpats = [str(q.get("pattern")) for q in (args.get("queries") or []) if isinstance(q, dict) and q.get("pattern")]
+                    cmd = " | ".join(qpats)
                 if cmd:
                     flat_cmd = " ".join(str(cmd).splitlines())[:300]
                     seg = f"[TOOL:{tname}] {flat_cmd}"
@@ -770,6 +777,11 @@ def _extract_snippet(body: str, pattern: re.Pattern[str], ctx: int = 120, max_hi
     return snippets
 
 
+def _tokenize_search_query(q_clean: str) -> list[str]:
+    tokens = [m[0] or m[1] for m in re.findall(r'"([^"]+)"|(\S+)', q_clean)]
+    return [t.strip() for t in tokens if t.strip()]
+
+
 def search_cross(
     query: str,
     *,
@@ -790,39 +802,45 @@ def search_cross(
         return 2
 
     flags = 0 if case_sensitive else re.IGNORECASE
-    pat_str = query if regex else re.escape(q_clean)
-    try:
-        pat = re.compile(pat_str, flags)
-    except re.error as exc:
-        print(f"Invalid regex '{query}': {exc}", file=sys.stderr)
-        return 2
-
     where_clauses: list[str] = []
     params: list[Any] = []
 
-    if not regex and len(q_clean) >= 3:
-        escaped_q = '"' + q_clean.replace('"', '""') + '"'
-        where_clauses.append("docs_fts MATCH ?")
-        params.append("{title body} : " + escaped_q)
-    elif not regex:
-        esc_like = _escape_like(q_clean)
-        where_clauses.append("(docs_fts.body LIKE ? ESCAPE '\\' OR docs_fts.title LIKE ? ESCAPE '\\')")
-        like_q = f"%{esc_like}%"
-        params.extend([like_q, like_q])
+    if regex:
+        try:
+            pat = re.compile(query, flags)
+        except re.error as exc:
+            print(f"Invalid regex '{query}': {exc}", file=sys.stderr)
+            return 2
+        token_pats = [pat]
+    else:
+        tokens = _tokenize_search_query(q_clean) or [q_clean]
+        token_pats = [re.compile(re.escape(t), flags) for t in tokens]
+        pat = re.compile("|".join(re.escape(t) for t in sorted(set(tokens), key=len, reverse=True)), flags)
+        fts_terms = ['"' + t.replace('"', '""') + '"' for t in tokens if len(t) >= 3]
+        short_terms = [t for t in tokens if len(t) < 3]
+        if fts_terms:
+            where_clauses.append("docs_fts MATCH ?")
+            params.append("{title body} : " + " AND ".join(fts_terms))
+        for st_tok in short_terms:
+            esc_like = _escape_like(st_tok)
+            where_clauses.append("(docs_fts.body LIKE ? ESCAPE '\\' OR docs_fts.title LIKE ? ESCAPE '\\')")
+            like_q = f"%{esc_like}%"
+            params.extend([like_q, like_q])
 
     if source and source != "all":
         raw_srcs = [s.strip() for s in source.split(",") if s.strip()]
-        srcs: list[str] = []
-        for s in raw_srcs:
-            if s == "memory":
-                for expanded in ("memo", "memory"):
-                    if expanded not in srcs:
-                        srcs.append(expanded)
-            elif s not in srcs:
-                srcs.append(s)
-        placeholders = ",".join("?" for _ in srcs)
-        where_clauses.append(f"docs_fts.source IN ({placeholders})")
-        params.extend(srcs)
+        invalid = [s for s in raw_srcs if s not in VALID_CROSS_SOURCES]
+        if invalid:
+            print(
+                f"Invalid --source '{','.join(invalid)}'. Valid sources: {', '.join(sorted(VALID_CROSS_SOURCES))}, agy-deep",
+                file=sys.stderr,
+            )
+            return 2
+        srcs = list(dict.fromkeys(raw_srcs))
+        if "all" not in srcs:
+            placeholders = ",".join("?" for _ in srcs)
+            where_clauses.append(f"docs_fts.source IN ({placeholders})")
+            params.extend(srcs)
 
     if project and project not in ("current", "outside"):
         ep = _escape_like(project.strip())
@@ -848,8 +866,10 @@ def search_cross(
         total_hits = 0
         for path_s, src, doc_id, proj, title, body, mtime in con.execute(sql, params):
             combined = f"{title}\n{body}"
+            if not all(tp.search(combined) for tp in token_pats):
+                continue
             if limit > 0 and len(hits) >= limit:
-                total_hits += bool(pat.search(combined))
+                total_hits += 1
                 continue
             snips = _extract_snippet(combined, pat, ctx=context_chars, max_hits=max(1, max_per_doc))
             if not snips:
@@ -925,9 +945,7 @@ def _query_cross_meta(
     rank_order = "CASE source WHEN 'memo' THEN 0 WHEN 'adr' THEN 1 WHEN 'memory' THEN 2 ELSE 3 END, mtime DESC"
     src_clause = ""
     src_params: list[str] = []
-    if src_filter == "memory":
-        src_clause = "source IN ('memo', 'memory') AND "
-    elif src_filter:
+    if src_filter:
         src_clause = "source = ? AND "
         src_params = [src_filter]
     try:
@@ -1053,28 +1071,6 @@ def resolve_cross_doc(
         "xml": header + safe_xml_body + footer,
         "md": md_header + text + "\n",
     }
-
-
-def read_cross(target: str, *, max_chars: int = 40_000, no_tools: bool = False, as_json: bool = False) -> Optional[int]:
-    """Read indexed session or memory/ADR document by `<source>:<id>` or bare UUID prefix.
-    Returns exit code if matched, or None if not found in cross sources.
-    """
-    doc = resolve_cross_doc(target, max_chars=max_chars, no_tools=no_tools)
-    if doc is None:
-        return None
-
-    if as_json:
-        print(
-            json.dumps(
-                {k: doc[k] for k in ("source", "id", "project", "title", "path", "output_chars", "content")},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return 0
-
-    sys.stdout.write(doc["xml"])
-    return 0
 
 
 def _resolve_memo_target(project: str) -> tuple[Path, str]:
