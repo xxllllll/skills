@@ -12,7 +12,9 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
+import secrets
 import shlex
 import shutil
 import stat
@@ -811,6 +813,112 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def _norm_str_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value]
+
+
+def _parse_docker_image_inspect(raw_json: str, *, context: str) -> dict[str, Any]:
+    """Parse raw `docker image inspect` JSON without Go templates (immune to Docker 29.x omitempty)."""
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        preview = raw_json.strip()[:200]
+        raise HostSSHError(f"{context}返回的镜像元信息 JSON 解析失败: {exc}\n原始输出片段: {preview}", exit_code=1) from exc
+
+    if isinstance(payload, list):
+        if len(payload) != 1:
+            raise HostSSHError(
+                f"{context}返回了异常的镜像元信息条目数 ({len(payload)})",
+                exit_code=1,
+            )
+        if not isinstance(payload[0], dict):
+            raise HostSSHError(
+                f"{context}返回的镜像元信息条目格式异常: 期望 JSON 对象",
+                exit_code=1,
+            )
+        item = payload[0]
+    elif isinstance(payload, dict):
+        item = payload
+    else:
+        raise HostSSHError(f"{context}返回的镜像元信息格式异常: 期望 JSON 数组或对象", exit_code=1)
+
+    raw_id = item.get("Id")
+    image_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    if not image_id:
+        raise HostSSHError(f"{context}返回的镜像元信息缺少有效的 Id 字段", exit_code=1)
+
+    raw_arch = item.get("Architecture")
+    arch = norm_arch(raw_arch.strip() if isinstance(raw_arch, str) else None)
+
+    raw_size = item.get("Size", 0)
+    if isinstance(raw_size, bool):
+        size_bytes = 0
+    elif isinstance(raw_size, int):
+        size_bytes = max(0, raw_size)
+    elif isinstance(raw_size, float) and math.isfinite(raw_size):
+        size_bytes = max(0, int(raw_size))
+    elif isinstance(raw_size, str) and raw_size.strip().isascii() and raw_size.strip().isdigit():
+        size_bytes = int(raw_size.strip())
+    else:
+        size_bytes = 0
+
+    rootfs = item.get("RootFS")
+    raw_layers = rootfs.get("Layers") if isinstance(rootfs, dict) else None
+    layers = [str(x) for x in raw_layers] if isinstance(raw_layers, list) else []
+
+    raw_cfg = item.get("Config")
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+    raw_user = cfg.get("User")
+    raw_workdir = cfg.get("WorkingDir")
+    canonical_cfg = {
+        "env": _norm_str_list(cfg.get("Env")),
+        "entrypoint": _norm_str_list(cfg.get("Entrypoint")),
+        "cmd": _norm_str_list(cfg.get("Cmd")),
+        "user": "" if raw_user is None else str(raw_user),
+        "working_dir": "" if raw_workdir is None else str(raw_workdir),
+    }
+    cfg_blob = json.dumps(canonical_cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    cfg_hash = hashlib.sha256(cfg_blob.encode("utf-8")).hexdigest()[:24]
+
+    return {
+        "id": image_id,
+        "arch": arch,
+        "size": size_bytes,
+        "layers": layers,
+        "cfg_hash": cfg_hash,
+    }
+
+
+def _extract_remote_meta_json(
+    stdout: str, begin_marker: str, end_marker: str
+) -> tuple[str | None, list[str]]:
+    """Extract delimited remote JSON payload while preserving surrounding non-empty output lines."""
+    extra_lines: list[str] = []
+    captured: list[str] = []
+    state = "before"  # before -> inside -> after
+    for raw_line in stdout.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        stripped = line.strip()
+        if state == "before" and stripped == begin_marker:
+            state = "inside"
+            continue
+        if state == "inside":
+            if stripped == end_marker:
+                state = "after"
+                continue
+            captured.append(line)
+            continue
+        if stripped:
+            extra_lines.append(line)
+
+    if state != "after":
+        return None, extra_lines
+    blob = "\n".join(captured).strip()
+    return (blob or None), extra_lines
+
+
 def cmd_image_push(args: argparse.Namespace) -> int:
     cfg = load_config(resolve_config_path(args.config))
     host, override = find_host(cfg, args.host)
@@ -822,30 +930,28 @@ def cmd_image_push(args: argparse.Namespace) -> int:
         raise HostSSHError("本机未找到 `docker` 命令。")
 
     image = args.image
-    insp_fmt = (
-        "{{.Id}}|{{.Architecture}}|{{.Size}}|{{json .RootFS.Layers}}"
-        "|{{json .Config.Env}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}|{{.Config.WorkingDir}}"
-    )
     insp = subprocess.run(
-        ["docker", "image", "inspect", "--format", insp_fmt, image],
+        ["docker", "image", "inspect", image],
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if insp.returncode != 0:
-        raise HostSSHError(f"本地未找到 Docker 镜像 `{image}`:\n{(insp.stderr or insp.stdout).strip()}")
+        detail = insp.stderr.strip() or insp.stdout.strip()
+        detail_low = detail.lower()
+        if "no such image" in detail_low or "no such object" in detail_low:
+            raise HostSSHError(f"本地未找到 Docker 镜像 `{image}`:\n{detail}")
+        raise HostSSHError(
+            f"读取本地 Docker 镜像 `{image}` 元信息失败:\n{detail}",
+            exit_code=insp.returncode or 1,
+        )
 
-    parts = insp.stdout.strip().split("|", 4)
-    if len(parts) != 5:
-        raise HostSSHError(f"无法解析镜像元信息: {insp.stdout.strip()}")
-    local_id, raw_arch, raw_size, raw_layers, local_cfg_blob = parts
-    local_arch = norm_arch(raw_arch)
-    size_mb = int(raw_size) / (1024 * 1024)
-    local_cfg_hash = hashlib.sha256(local_cfg_blob.strip().encode("utf-8")).hexdigest()[:24]
-    try:
-        parsed_layers = json.loads(raw_layers)
-        local_layers = [str(x) for x in parsed_layers] if isinstance(parsed_layers, list) else []
-    except json.JSONDecodeError:
-        local_layers = []
+    local_meta = _parse_docker_image_inspect(insp.stdout, context=f"本地镜像 `{image}` ")
+    local_id = local_meta["id"]
+    local_arch = local_meta["arch"]
+    size_mb = local_meta["size"] / (1024 * 1024)
+    local_cfg_hash = local_meta["cfg_hash"]
+    local_layers = local_meta["layers"]
 
     # Architecture guardrail
     host_arch = host["arch"]
@@ -902,14 +1008,13 @@ def cmd_image_push(args: argparse.Namespace) -> int:
         comp_argv = None
         remote_load = f"{q_docker} load"
 
-    remote_fmt = (
-        "{{.Id}}|{{.Architecture}}|{{json .RootFS.Layers}}"
-        "|{{json .Config.Env}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}|{{.Config.WorkingDir}}"
-    )
+    nonce = secrets.token_hex(8)
+    begin_marker = f"HOST_SSH_REMOTE_META_BEGIN_{nonce}"
+    end_marker = f"HOST_SSH_REMOTE_META_END_{nonce}"
     inner_bash = (
         f"set -euo pipefail; {remote_load}; "
-        f"meta=$({q_docker} image inspect --format {shlex.quote(remote_fmt)} {q_img}); "
-        f"printf 'HOST_SSH_REMOTE_META=%s\\n' \"$meta\""
+        f"meta=$({q_docker} image inspect {q_img}); "
+        f"printf '\\n%s\\n%s\\n%s\\n' {shlex.quote(begin_marker)} \"$meta\" {shlex.quote(end_marker)}"
     )
     remote_script = f"bash -c {shlex.quote(inner_bash)}"
 
@@ -937,6 +1042,7 @@ def cmd_image_push(args: argparse.Namespace) -> int:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         ssh_stdin.close()
 
@@ -966,30 +1072,20 @@ def cmd_image_push(args: argparse.Namespace) -> int:
             exit_code=rc_ssh or rc_comp or rc_save or 1,
         )
 
-    remote_meta = None
-    for line in ssh_out.splitlines():
-        if line.startswith("HOST_SSH_REMOTE_META="):
-            remote_meta = line.split("=", 1)[1].strip()
-        elif line.strip():
-            print(line)
+    remote_meta_json, extra_lines = _extract_remote_meta_json(ssh_out, begin_marker, end_marker)
+    for line in extra_lines:
+        print(line)
 
-    if not remote_meta:
-        raise HostSSHError("远端加载后未能读取镜像元信息（HOST_SSH_REMOTE_META 为空）", exit_code=1)
+    if not remote_meta_json:
+        preview = ssh_out.strip()[:200] or ssh_err.strip()[:200]
+        suffix = f"\n原始输出片段: {preview}" if preview else ""
+        raise HostSSHError(f"远端加载后未能读取完整的镜像元信息 JSON{suffix}", exit_code=1)
 
-    r_parts = remote_meta.split("|", 3)
-    if len(r_parts) < 3 or not r_parts[0].strip():
-        raise HostSSHError(f"远端镜像元信息格式异常: {remote_meta}", exit_code=1)
-    remote_id = r_parts[0].strip()
-    remote_raw_arch = r_parts[1].strip()
-    remote_raw_layers = r_parts[2].strip()
-    remote_cfg_blob = r_parts[3].strip() if len(r_parts) == 4 else ""
-    remote_cfg_hash = hashlib.sha256(remote_cfg_blob.encode("utf-8")).hexdigest()[:24] if remote_cfg_blob else ""
-    remote_arch = norm_arch(remote_raw_arch)
-    try:
-        r_parsed = json.loads(remote_raw_layers)
-        remote_layers = [str(x) for x in r_parsed] if isinstance(r_parsed, list) else []
-    except json.JSONDecodeError:
-        remote_layers = []
+    remote_meta = _parse_docker_image_inspect(remote_meta_json, context=f"远端镜像 `{image}` ")
+    remote_id = remote_meta["id"]
+    remote_arch = remote_meta["arch"]
+    remote_layers = remote_meta["layers"]
+    remote_cfg_hash = remote_meta["cfg_hash"]
 
     if not args.no_check_arch and local_arch and remote_arch and local_arch != remote_arch:
         raise HostSSHError(
@@ -998,13 +1094,13 @@ def cmd_image_push(args: argparse.Namespace) -> int:
         )
 
     id_match = (remote_id == local_id)
-    cfg_match = (not remote_cfg_hash) or (remote_cfg_hash == local_cfg_hash)
+    cfg_match = (remote_cfg_hash == local_cfg_hash)
     layers_match = (bool(local_layers) and remote_layers == local_layers and cfg_match)
     if not (id_match or layers_match):
         raise HostSSHError(
             f"远端加载后的镜像摘要与本地不一致！\n"
             f"  local:  id={local_id} layers={len(local_layers)} cfg={local_cfg_hash}\n"
-            f"  remote: id={remote_id} layers={len(remote_layers)} cfg={remote_cfg_hash or '(none)'}",
+            f"  remote: id={remote_id} layers={len(remote_layers)} cfg={remote_cfg_hash}",
             exit_code=1,
         )
 
