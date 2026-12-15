@@ -32,7 +32,7 @@ description: '连接个人服务器、执行 SSH 远程命令、传输文件或�
 - **失败即止，严禁试错循环**：认证失败、连接拒绝或超时（如 `exit 255`）时，立刻停止并原样汇报诊断信息，**绝不**扫描 `~/.ssh/` 逐把试密钥、猜测其他用户名或切回 Bitwarden 等 SSH Agent。
 - **无缝 stdin 透传**：`exec` 传入远端命令时自动继承标准输入，直接兼容 `python3 - <<'PY'`、`docker exec -i <pg> psql ... <<'SQL'`、`cat file | ...`；若不传命令只喂脚本，使用 `-s/--stdin`（默认 `bash -s`）。
 - **镜像推送防错**：本地构建的 Docker 镜像优先走 `image-push`，默认校验本地镜像架构与目标主机 `arch` 一致，并同时支持 Image ID 与 `.RootFS.Layers` 层摘要跨引擎核验（兼容 Docker containerd 存储与经典引擎）；直接覆盖固定标签时建议带 `--backup-tag <prev>`。
-- **远端探活与预验闭环（严禁 `sleep` 轮询）**：更新/重启远端容器或拉起后台任务后，优先调用本机 `ops-probe wait <host> --container <name> [--url <url>]`（或 `--pid <pid> [--log <path>]`）阻塞等待就绪或进程结束，不手写 `sleep + docker ps / curl` 循环；工作区已登记容器预验契约的项目可直接调用 `repo-gate stage <repo>`（回退调 `--rollback`）。
+- **远端探活与预验闭环（严禁 `sleep` 轮询）**：更新/重启远端容器或拉起后台任务后，优先调用本机 `ops-probe wait --host <host> --container <name> [--url <url>]`（或 `--pid <pid> [--log <path>]`）阻塞等待就绪或进程结束，不手写 `sleep + docker ps / curl` 循环；工作区已登记容器预验契约的项目可直接调用 `repo-gate stage <repo>`（回退调 `--rollback`）。
 - **平台与写操作边界**：`kind=routeros` 主机无 bash/Docker，仅传 RouterOS CLI 语法；执行删数据、改防火墙或重启核心反向代理/数据库/DNS 服务前先向用户确认。
 
 ## 常用组合
