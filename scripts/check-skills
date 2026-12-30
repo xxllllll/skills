@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Agent Skills 确定性静态门禁脚本：只读校验 frontmatter 契约、本地相对死链与单端私有耦合。
+
+用法：
+  check-skills [path ...] [--external]
+
+参数：
+  path         可选；默认扫描所在仓库根下的 skills/*/SKILL.md。
+               可传技能集合目录（扫描 <dir>/*/SKILL.md）、单个技能目录或 SKILL.md 文件。
+  --external   放宽第三方外部技能的首句 80 字符限制（及已加引号 description 内的半角 ": " 为 WARN），
+               死链、frontmatter 结构、未加引号裸 ": " 与单端私有耦合照常硬拦截。
+
+退出码：
+  0  全部检查通过（无 ERROR）
+  1  存在规则违规（ERROR）
+  2  参数错误、路径不存在、未找到 SKILL.md 或文件读取异常
+"""
+import re
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+NAME_RE = re.compile(r"^[a-z0-9-]+$")
+TOP_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:(?:\s*(.*))?$")
+ALLOWED_SCHEMES = (
+    "http://",
+    "https://",
+    "mailto:",
+    "obsidian://",
+    "file://",
+    "conversation://",
+    "sidecar://",
+    "magpie://",
+)
+FENCE_OPEN_RE = re.compile(r"^(?:(`{3,})[^`]*|(~{3,}).*)$")
+BACKTICK_RUN_RE = re.compile(r"`+")
+MD_LINK_RE = re.compile(
+    r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\("
+    r"(\s*<[^>]+>(?:\s+[\"'][^\"']*[\"'])?"
+    r"|[^()\s]*(?:\([^()\s]*\)[^()\s]*)*(?:\s+[\"'][^\"']*[\"'])?\s*)\)"
+)
+HOST_COUPLING_RE = re.compile(
+    r"api2\.cursor\.sh"
+    r"|~/\.cursor/projects/"
+    r"|\$\{?HOME\}?/\.cursor/projects/"
+    r"|update_state\(\s*target\s*:\s*(?:[\"'][^\"']*[\"'])?\)?"
+    r"|SendToUser\("
+)
+
+DESC_MAX_FIRST_SENTENCE = 80
+BLOCK_SCALARS = {"|", "|-", "|+", ">", ">-", ">+"}
+
+
+def format_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(Path.cwd()))
+    except ValueError:
+        return str(path)
+
+
+def unquote_yaml_scalar(raw: str) -> tuple[str, bool, str | None]:
+    """解析单行 YAML 标量，返回 (解析后的字符串, 是否合法加引号, 语法错误信息)。"""
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        inner = raw[1:-1]
+        # YAML 单引号内仅允许 '' 转义单引号；若剥离 '' 后仍有孤立 ' 说明提前闭合（如 'a': 'b'）
+        if "'" in inner.replace("''", ""):
+            return raw, False, "单引号字符串未闭合或含未转义单引号"
+        return inner.replace("''", "'"), True, None
+
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        out: list[str] = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\":
+                if i + 1 >= len(inner):
+                    return raw, False, "双引号字符串末尾存在悬空转义符"
+                nxt = inner[i + 1]
+                escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
+                out.append(escapes.get(nxt, nxt))
+                i += 2
+                continue
+            if ch == '"':
+                return raw, False, "双引号字符串中间出现未转义双引号"
+            out.append(ch)
+            i += 1
+        return "".join(out), True, None
+
+    if raw and raw[0] in ("'", '"'):
+        return raw, False, "引号未闭合"
+    return raw, False, None
+
+
+def parse_frontmatter(raw: str, disp: str) -> tuple[dict[str, dict], int, bool, list[str]]:
+    """解析 frontmatter，返回 (字段字典, 正文起始 1-based 行号, 是否具备闭合框架, 错误列表)。"""
+    errors: list[str] = []
+    if not (raw.startswith("---\n") or raw.startswith("---\r\n")):
+        errors.append(f"ERROR [frontmatter] {disp}:1 -> 文件必须以 ---\\n...\\n--- 开头")
+        return {}, 1, False, errors
+
+    lines = raw.splitlines()
+    close_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---" and not lines[idx][:1].isspace():
+            close_idx = idx
+            break
+
+    if close_idx is None:
+        errors.append(f"ERROR [frontmatter] {disp}:1 -> frontmatter 缺少闭合 ---")
+        return {}, len(lines) + 1, False, errors
+
+    fields: dict[str, dict] = {}
+    current_key: str | None = None
+    block_style: str | None = None
+    block_lines: list[str] = []
+
+    def flush_block() -> None:
+        nonlocal block_style, block_lines
+        if current_key and block_style is not None:
+            non_empty = [len(l) - len(l.lstrip(" ")) for l in block_lines if l.strip()]
+            indent = min(non_empty) if non_empty else 0
+            stripped = [l[indent:] if len(l) >= indent else "" for l in block_lines]
+            joiner = "\n" if block_style.startswith("|") else " "
+            val = joiner.join(stripped).strip()
+            fields[current_key]["value"] = val
+            fields[current_key]["quoted"] = True
+        block_style = None
+        block_lines = []
+
+    for idx in range(1, close_idx):
+        lineno = idx + 1
+        line = lines[idx]
+        if block_style is not None:
+            if not line.strip() or line[0].isspace():
+                block_lines.append(line)
+                continue
+            flush_block()
+
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+
+        if line[0].isspace():
+            if current_key and not fields[current_key]["quoted"] and fields[current_key]["raw"]:
+                cont = line.strip()
+                fields[current_key]["raw"] += " " + cont
+                fields[current_key]["value"] += " " + cont
+            continue
+
+        m = TOP_KEY_RE.match(line)
+        if not m:
+            errors.append(f"ERROR [frontmatter] {disp}:{lineno} -> 非法 frontmatter 语法: {line.strip()}")
+            current_key = None
+            continue
+
+        key = m.group(1)
+        raw_val = (m.group(2) or "").strip()
+        current_key = key
+
+        if raw_val in BLOCK_SCALARS:
+            fields[key] = {"line": lineno, "raw": raw_val, "value": "", "quoted": True}
+            block_style = raw_val
+            block_lines = []
+            continue
+
+        val, is_quoted, quote_err = unquote_yaml_scalar(raw_val)
+        if quote_err:
+            errors.append(f"ERROR [frontmatter] {disp}:{lineno} -> {key} {quote_err}")
+        fields[key] = {"line": lineno, "raw": raw_val, "value": val, "quoted": is_quoted}
+
+    flush_block()
+    return fields, close_idx + 2, True, errors
+
+
+def strip_inline_code(line: str) -> str:
+    """按 CommonMark §6.1 线性配对等长反引号串，剥离行内代码。"""
+    runs = list(BACKTICK_RUN_RE.finditer(line))
+    if not runs:
+        return line
+    out: list[str] = []
+    pos = 0
+    i = 0
+    while i < len(runs):
+        open_run = runs[i]
+        target_len = open_run.end() - open_run.start()
+        close_idx = next(
+            (j for j in range(i + 1, len(runs)) if runs[j].end() - runs[j].start() == target_len),
+            None,
+        )
+        if close_idx is not None:
+            out.append(line[pos : open_run.start()])
+            pos = runs[close_idx].end()
+            i = close_idx + 1
+        else:
+            i += 1
+    out.append(line[pos:])
+    return "".join(out)
+
+
+def extract_link_target(raw_inside_parens: str) -> str:
+    s = raw_inside_parens.strip()
+    if not s:
+        return ""
+    if s.startswith("<"):
+        end = s.find(">")
+        return s[1:end].strip() if end != -1 else s
+    # 剥离可选的尾部引号 title: path/to/file.md "title"
+    m = re.match(r"^(\S+?)(?:\s+[\"'][^\"']*[\"'])?$", s)
+    return m.group(1) if m else s
+
+
+def check_skill_file(skill_file: Path, external: bool) -> tuple[list[str], list[str], str | None]:
+    """校验单个 SKILL.md，返回 (errors, warnings, io_error)。"""
+    disp = format_path(skill_file)
+    try:
+        raw = skill_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], [], f"ERROR [io] {disp} -> 读取失败: {exc}"
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    fields, body_start_line, has_frame, fm_errors = parse_frontmatter(raw, disp)
+    errors.extend(fm_errors)
+
+    if has_frame:
+        parent_name = skill_file.parent.name
+        name_info = fields.get("name")
+        if not name_info or not name_info["value"].strip():
+            line_no = name_info["line"] if name_info else 1
+            errors.append(f"ERROR [frontmatter] {disp}:{line_no} -> 缺少非空 name 字段")
+        else:
+            name_val = name_info["value"].strip()
+            name_line = name_info["line"]
+            if not NAME_RE.match(name_val):
+                errors.append(
+                    f"ERROR [frontmatter] {disp}:{name_line} -> name '{name_val}' 须匹配 ^[a-z0-9-]+$"
+                )
+            if name_val != parent_name:
+                errors.append(
+                    f"ERROR [frontmatter] {disp}:{name_line} -> name '{name_val}' 与父目录名 '{parent_name}' 不符"
+                )
+
+        desc_info = fields.get("description")
+        if not desc_info or not desc_info["value"].strip():
+            line_no = desc_info["line"] if desc_info else 1
+            errors.append(f"ERROR [frontmatter] {disp}:{line_no} -> 缺少非空 description 字段")
+        else:
+            desc_val = desc_info["value"].strip()
+            desc_raw = desc_info["raw"]
+            desc_line = desc_info["line"]
+            is_quoted = desc_info["quoted"]
+
+            if not is_quoted and (": " in desc_raw or ": " in desc_val):
+                errors.append(
+                    f'ERROR [colon-space] {disp}:{desc_line} -> 未加引号的裸 description 含半角 ": "'
+                )
+            elif is_quoted and ": " in desc_val:
+                msg = f'{disp}:{desc_line} -> description 含半角 ": "（避免简易 YAML 解析器截断）'
+                if external:
+                    warnings.append(f"WARN [colon-space] {msg}")
+                else:
+                    errors.append(f"ERROR [colon-space] {msg}")
+
+            first_sentence = re.split(r"。|\. ", desc_val, maxsplit=1)[0]
+            if len(first_sentence) > DESC_MAX_FIRST_SENTENCE:
+                msg = (
+                    f"{disp}:{desc_line} -> description 首句 {len(first_sentence)} 字符"
+                    f"（上限 {DESC_MAX_FIRST_SENTENCE}）"
+                )
+                if external:
+                    warnings.append(f"WARN [desc-length] {msg}")
+                else:
+                    errors.append(f"ERROR [desc-length] {msg}")
+
+    lines = raw.splitlines()
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for idx in range(body_start_line - 1, len(lines)):
+        lineno = idx + 1
+        line = lines[idx]
+        stripped = line.lstrip()
+
+        if not in_fence:
+            fm = FENCE_OPEN_RE.match(stripped)
+            if fm:
+                marker = fm.group(1) or fm.group(2)
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        else:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+                in_fence = False
+            continue
+
+        # 3. 单端私有协议/路径污染拦截（扫描非 fenced 代码块正文，含行内反引号调用）
+        for cm in HOST_COUPLING_RE.finditer(line):
+            errors.append(f"ERROR [host-coupling] {disp}:{lineno} -> {cm.group(0)}")
+
+        # 2. Markdown 本地相对路径死链硬拦截（进一步剥离行内代码 `...`）
+        no_inline = strip_inline_code(line)
+        for lm in MD_LINK_RE.finditer(no_inline):
+            target = extract_link_target(lm.group(1))
+            if not target or target.startswith("#") or target.lower().startswith(ALLOWED_SCHEMES):
+                continue
+            rel = target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not rel:
+                continue
+            candidate = skill_file.parent / rel
+            unquoted_candidate = skill_file.parent / unquote(rel)
+            if not candidate.exists() and not unquoted_candidate.exists():
+                errors.append(f"ERROR [dead-link] {disp}:{lineno} -> {target}")
+
+    return errors, warnings, None
+
+
+def discover_skill_files(raw_paths: list[str]) -> tuple[list[Path], list[str]]:
+    io_errors: list[str] = []
+    discovered: list[Path] = []
+    seen: set[Path] = set()
+
+    def add_file(f: Path) -> None:
+        rf = f.resolve()
+        if rf not in seen:
+            seen.add(rf)
+            discovered.append(f)
+
+    if not raw_paths:
+        repo_skills = Path(__file__).resolve().parent.parent / "skills"
+        if not repo_skills.is_dir():
+            return [], [f"ERROR [io] 默认技能目录不存在: {repo_skills}"]
+        for child in sorted(repo_skills.iterdir()):
+            if child.is_dir() and not child.name.startswith(".") and (child / "SKILL.md").is_file():
+                add_file(child / "SKILL.md")
+        if not discovered:
+            return [], [f"ERROR [io] 未找到任何 <skill>/SKILL.md: {repo_skills}"]
+        return discovered, []
+
+    for raw in raw_paths:
+        p = Path(raw).expanduser()
+        if not p.exists():
+            io_errors.append(f"ERROR [io] 路径不存在: {raw}")
+            continue
+        if p.is_file():
+            if p.name != "SKILL.md":
+                io_errors.append(f"ERROR [io] 目标文件不是 SKILL.md: {raw}")
+            else:
+                add_file(p)
+            continue
+        if p.is_dir():
+            if (p / "SKILL.md").is_file():
+                add_file(p / "SKILL.md")
+                continue
+            children = [
+                c / "SKILL.md"
+                for c in sorted(p.iterdir())
+                if c.is_dir() and not c.name.startswith(".") and (c / "SKILL.md").is_file()
+            ]
+            if not children and (p / "skills").is_dir():
+                children = [
+                    c / "SKILL.md"
+                    for c in sorted((p / "skills").iterdir())
+                    if c.is_dir() and not c.name.startswith(".") and (c / "SKILL.md").is_file()
+                ]
+            if not children:
+                io_errors.append(f"ERROR [io] 目录下未找到任何 <skill>/SKILL.md: {raw}")
+                continue
+            for cf in children:
+                add_file(cf)
+            continue
+        io_errors.append(f"ERROR [io] 不支持的路径类型: {raw}")
+
+    return discovered, io_errors
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__.strip())
+        return 0
+
+    external = False
+    raw_paths: list[str] = []
+    for arg in args:
+        if arg == "--external":
+            external = True
+        elif arg.startswith("-"):
+            print(f"ERROR [cli] 未知选项: {arg}（使用 --help 查看用法）")
+            return 2
+        else:
+            raw_paths.append(arg)
+
+    skill_files, io_errors = discover_skill_files(raw_paths)
+    for err in io_errors:
+        print(err)
+    if io_errors:
+        return 2
+
+    total_errors = 0
+    total_warnings = 0
+
+    for sf in skill_files:
+        errs, warns, io_err = check_skill_file(sf, external=external)
+        if io_err:
+            print(io_err)
+            return 2
+        for e in errs:
+            print(e)
+        for w in warns:
+            print(w)
+        total_errors += len(errs)
+        total_warnings += len(warns)
+
+    status = "FAIL" if total_errors else "OK"
+    mode = " (external)" if external else ""
+    print(f"{status}{mode}: 扫描 {len(skill_files)} 个技能，{total_errors} 错误，{total_warnings} 警告")
+    return 1 if total_errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
