@@ -15,7 +15,8 @@
 xmem index
 xmem search "launchd python3" --source memo
 xmem search '"SET LOCAL jit=off" CloudSpine' --source memo,adr
-xmem read CloudSpine
+xmem read memo:MEMO --toc
+xmem read "CloudSpine#Webhook"
 xmem read memo:PROFILE
 xmem read current --stats
 xmem memo list --project homelab

@@ -16,9 +16,10 @@ description: '跨端记忆、ADR 与历史对话毫秒级检索、摘要提取�
 | 场景 | 命令 | 说明 |
 | --- | --- | --- |
 | 跨端毫秒检索 | `xmem search "<词1 词2>" [--source all\|memo,adr\|memory\|vault] [--project 仓名]` | 空格多词自动做 `AND` 交集检索，双引号 `"精确短语"` 做连续匹配，`-E` 支持正则 |
+| 章节目录与点读 | `xmem read <doc> --toc` / `xmem read "<doc>#<1..N\|词>"` | 浏览 Markdown 二/三级章节大小与摘要，或按序号/标题关键词无损点读单节（亦支持 `--section`） |
 | 精确读取记忆/会话 | `xmem read [target]` | 支持 `current`、仓名（如 `CloudSpine`）、`memo:PROFILE`、`memo:MEMO`、`memory:MEMORY`、`adr:<path>`、任意端 UUID 前缀 |
-| 沉淀或修订记忆 | `xmem memo add [--project 仓名] [--tag pitfall] "<标题>" "<结论>"` | 追加 `MEMO.md` 通用运维锚点或新建项目档案；**已有结构化主题节的 `projects/<仓名>.md` 或推翻旧结论时，优先直接编辑对应 `.md` 合并至终态** |
-| 查看共享记忆总览 | `xmem memo list [--project 仓名] [-n 20]` | 展示 `shared-memory/` 各档案容量及跨仓近期新增锚点 |
+| 沉淀或修订记忆 | `xmem memo add [--project 仓名] [--tag pitfall] [--allow-secret] "<标题>" "<结论>"` | 同目录原子落盘并默认拦截明文私钥/Token/JWT/密码（退出码 `2`）；**已有结构化主题节的 `projects/<仓名>.md` 或推翻旧结论时，优先直接编辑对应 `.md` 合并至终态** |
+| 查看共享记忆总览 | `xmem memo list [--project 仓名] [-n 20]` | 展示 `shared-memory/` 各档案容量、超水位告警（`MEMO.md > 40KB` / 项目档案 `> 20KB`）及近期锚点 |
 | 索引同步与重建 | `xmem index [--rebuild]` | 增量同步或全量重建 `~/.cache/xmem/fts.sqlite`（编辑 `shared-memory/` 自动穿透 `20s` TTL） |
 | AGY 会话列表/体检 | `xmem list [-s 词] [--all-projects]` / `xmem info [target]` / `xmem artifacts [target]` | 查看压缩状态、`thinking` 占比、预估交接 Token 与产物路径 |
 | 新会话接力迁移 | `xmem handoff [target] [--dry-run]` | 经本机 `ConversationService` 新建会话并注入清洗后的上下文 |

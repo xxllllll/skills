@@ -20,20 +20,24 @@ import re
 import sqlite3
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
 HOME = Path.home()
 CODE_ROOT = Path("/Volumes/Other/Code")
-CACHE_DIR = HOME / ".cache" / "xmem"
+CACHE_DIR = Path(os.environ.get("XMEM_CACHE_DIR") or (HOME / ".cache" / "xmem"))
 DB_PATH = CACHE_DIR / "fts.sqlite"
 STAMP_PATH = CACHE_DIR / ".last_sync"
 SYNC_TTL_SEC = 20.0
-SHARED_MEM_DIR = HOME / ".config" / "magpie" / "shared-memory"
+SHARED_MEM_DIR = Path(os.environ.get("XMEM_SHARED_MEM_DIR") or (HOME / ".config" / "magpie" / "shared-memory"))
 SHARED_PROFILE_PATH = SHARED_MEM_DIR / "PROFILE.md"
 SHARED_MEMO_PATH = SHARED_MEM_DIR / "MEMO.md"
 SHARED_PROJECTS_DIR = SHARED_MEM_DIR / "projects"
 OBSIDIAN_VAULT_DIR = HOME / "Library" / "Mobile Documents" / "iCloud~md~obsidian" / "Documents" / "Vault"
+
+WARN_MEMO_MD_BYTES = 40 * 1024
+WARN_PROJECT_MD_BYTES = 20 * 1024
 
 RE_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 RE_UUID_TAIL = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
@@ -41,6 +45,42 @@ RE_CODE_REPO = re.compile(r"/Volumes/Other/[Cc]ode/([A-Za-z0-9._-]+)")
 SKIP_CODE_DIRS = {".git", "node_modules", "target", ".next", "dist", "build", "third_party", "__pycache__", ".venv"}
 RESERVED_NON_REPO_TAGS = {"global", "homelab", "homelab-scripts", "system", "code", "other"}
 VALID_CROSS_SOURCES = frozenset({"all", "memo", "adr", "memory", "vault", "rollout", "agy", "codex", "pi", "claude"})
+MARKDOWN_CROSS_SOURCES = frozenset({"memo", "adr", "memory", "vault", "rollout"})
+
+
+class NonMarkdownTargetError(ValueError):
+    """Raised when Markdown-only flags (--toc / --section) target a conversation transcript."""
+
+
+class SectionSelectionError(LookupError):
+    """Raised when a Markdown section index or heading keyword matches nothing or is out of range."""
+
+
+def estimate_tokens(chars: int) -> int:
+    """Rough mixed CJK/English token estimate (~2.5 chars/token conservative)."""
+    return max(1, int(chars / 2.5)) if chars > 0 else 0
+
+
+def _check_shared_mem_budget(path: Path, size_bytes: Optional[int] = None) -> Optional[tuple[int, str]]:
+    try:
+        rp = path.resolve()
+        mem_root = SHARED_MEM_DIR.resolve()
+        rp.relative_to(mem_root)
+    except (OSError, ValueError):
+        return None
+    if rp == SHARED_MEMO_PATH.resolve():
+        cap = WARN_MEMO_MD_BYTES
+    elif rp == SHARED_PROFILE_PATH.resolve() or rp.parent == SHARED_PROJECTS_DIR.resolve():
+        cap = WARN_PROJECT_MD_BYTES
+    else:
+        return None
+    try:
+        sz = int(size_bytes) if size_bytes is not None else path.stat().st_size
+    except OSError:
+        return None
+    if sz > cap:
+        return cap, f"[OVER BUDGET > {cap // 1024}KB: 建议归并同类节或下沉至仓内 ADR]"
+    return None
 
 _KNOWN_REPOS_CACHE: Optional[list[str]] = None
 
@@ -638,11 +678,98 @@ def _latest_shared_mem_mtime() -> float:
     if SHARED_PROJECTS_DIR.is_dir():
         try:
             for fp in SHARED_PROJECTS_DIR.glob("*.md"):
-                if fp.is_file():
+                if fp.is_file() and not fp.name.startswith("."):
                     latest = max(latest, fp.stat().st_mtime)
         except OSError:
             pass
     return latest
+
+
+def _sync_tier0_memos() -> dict[str, Any]:
+    """Fast incremental sync of Tier 0 shared-memory/*.md without traversing full disk sessions."""
+    global _KNOWN_REPOS_CACHE
+    _KNOWN_REPOS_CACHE = None
+    t0 = time.perf_counter()
+    tier0_files: list[Path] = []
+    for p in (SHARED_PROFILE_PATH, SHARED_MEMO_PATH):
+        if p.is_file():
+            tier0_files.append(p)
+    if SHARED_PROJECTS_DIR.is_dir():
+        for fp in sorted(SHARED_PROJECTS_DIR.glob("*.md")):
+            if fp.is_file() and not fp.name.startswith("."):
+                tier0_files.append(fp)
+
+    existing: dict[str, tuple[float, int]] = {}
+    if DB_PATH.exists():
+        rcon = _connect_db(readonly=True)
+        try:
+            existing = {
+                row[0]: (row[1], row[2])
+                for row in rcon.execute("SELECT path, mtime, size FROM files_meta WHERE source = 'memo'").fetchall()
+            }
+        except sqlite3.Error:
+            existing = {}
+        finally:
+            rcon.close()
+
+    seen_paths: set[str] = set()
+    skipped = 0
+    to_upsert: list[tuple[str, str, str, str, str, float, int, str, bool]] = []
+    for path in tier0_files:
+        p_str = str(path)
+        seen_paths.add(p_str)
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        prev = existing.get(p_str)
+        if prev is not None and prev[0] == st.st_mtime and prev[1] == st.st_size:
+            skipped += 1
+            continue
+        doc_id, proj, title, body = _extract_markdown_doc(path, "memo")
+        to_upsert.append((p_str, "memo", doc_id, proj, title, st.st_mtime, st.st_size, body, prev is not None))
+
+    stale = set(existing.keys()) - seen_paths
+    con = _connect_db()
+    try:
+        if to_upsert or stale:
+            con.execute("BEGIN IMMEDIATE")
+            with con:
+                for p_str, source, doc_id, proj, title, mtime, sz, body, had_prev in to_upsert:
+                    if had_prev:
+                        con.execute("DELETE FROM docs_fts WHERE path = ?", (p_str,))
+                    con.execute(
+                        "INSERT OR REPLACE INTO files_meta(path, source, doc_id, project, title, mtime, size) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (p_str, source, doc_id, proj, title, mtime, sz),
+                    )
+                    if body.strip():
+                        con.execute(
+                            "INSERT INTO docs_fts(path, source, doc_id, project, title, body) VALUES (?, ?, ?, ?, ?, ?)",
+                            (p_str, source, doc_id, proj, title, body),
+                        )
+                for sp in stale:
+                    con.execute("DELETE FROM files_meta WHERE path = ?", (sp,))
+                    con.execute("DELETE FROM docs_fts WHERE path = ?", (sp,))
+        counts = dict(con.execute("SELECT source, count(*) FROM files_meta GROUP BY source").fetchall())
+    finally:
+        con.close()
+
+    if (to_upsert or stale) and STAMP_PATH.exists():
+        try:
+            if (time.time() - STAMP_PATH.stat().st_mtime) < SYNC_TTL_SEC:
+                STAMP_PATH.touch()
+        except OSError:
+            pass
+
+    return {
+        "db_path": str(DB_PATH),
+        "updated": len(to_upsert),
+        "skipped": skipped,
+        "removed": len(stale),
+        "counts": counts,
+        "total_docs": sum(counts.values()),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
 
 
 def sync_index(rebuild: bool = False, quiet: bool = True, force: bool = False) -> dict[str, Any]:
@@ -795,11 +922,22 @@ def search_cross(
     as_json: bool = False,
 ) -> int:
     t0 = time.perf_counter()
-    sync_stats = sync_index(rebuild=False, quiet=True)
     q_clean = query.strip()
     if not q_clean:
         print("Empty search query", file=sys.stderr)
         return 2
+
+    srcs: list[str] = []
+    if source and source != "all":
+        raw_srcs = [s.strip() for s in source.split(",") if s.strip()]
+        invalid = [s for s in raw_srcs if s not in VALID_CROSS_SOURCES]
+        if invalid:
+            print(
+                f"Invalid --source '{','.join(invalid)}'. Valid sources: {', '.join(sorted(VALID_CROSS_SOURCES))}, agy-deep",
+                file=sys.stderr,
+            )
+            return 2
+        srcs = list(dict.fromkeys(raw_srcs))
 
     flags = 0 if case_sensitive else re.IGNORECASE
     where_clauses: list[str] = []
@@ -827,20 +965,15 @@ def search_cross(
             like_q = f"%{esc_like}%"
             params.extend([like_q, like_q])
 
-    if source and source != "all":
-        raw_srcs = [s.strip() for s in source.split(",") if s.strip()]
-        invalid = [s for s in raw_srcs if s not in VALID_CROSS_SOURCES]
-        if invalid:
-            print(
-                f"Invalid --source '{','.join(invalid)}'. Valid sources: {', '.join(sorted(VALID_CROSS_SOURCES))}, agy-deep",
-                file=sys.stderr,
-            )
-            return 2
-        srcs = list(dict.fromkeys(raw_srcs))
-        if "all" not in srcs:
-            placeholders = ",".join("?" for _ in srcs)
-            where_clauses.append(f"docs_fts.source IN ({placeholders})")
-            params.extend(srcs)
+    if srcs and "all" not in srcs:
+        placeholders = ",".join("?" for _ in srcs)
+        where_clauses.append(f"docs_fts.source IN ({placeholders})")
+        params.extend(srcs)
+
+    if srcs == ["memo"]:
+        sync_stats = _sync_tier0_memos()
+    else:
+        sync_stats = sync_index(rebuild=False, quiet=True)
 
     if project and project not in ("current", "outside"):
         ep = _escape_like(project.strip())
@@ -991,6 +1124,153 @@ def _query_cross_meta(
         con.close()
 
 
+RE_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+RE_H2_LINE = re.compile(r"^#{2}[ \t]+(.+?)[ \t]*$")
+RE_H3_LINE = re.compile(r"^#{3}[ \t]+(.+?)[ \t]*$")
+RE_TABLE_SEP = re.compile(r"^\|?[\s:|-]+\|[\s:|-]*$")
+RE_HR_LINE = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
+
+
+def _strip_md_inline_decorations(line: str) -> str:
+    s = line.strip()
+    s = re.sub(r"^(?:>[ \t]*)+", "", s)
+    s = re.sub(r"^#{1,6}[ \t]+", "", s)
+    s = re.sub(r"^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^(?:[-*+][ \t]+|\d+[.)][ \t]+)", "", s)
+    s = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
+    s = s.replace("**", "").replace("__", "").replace("~~", "").replace("`", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _extract_section_summary(body_lines: list[tuple[str, str]], max_len: int = 110) -> str:
+    """Pick first meaningful non-empty body line (preferring non-code lines), strip Markdown, cap at max_len."""
+    code_fallback = ""
+    for raw_line, kind in body_lines:
+        if kind == "fence":
+            continue
+        s = raw_line.strip()
+        if not s:
+            continue
+        if kind == "code":
+            if not code_fallback and not s.startswith("#!"):
+                code_fallback = re.sub(r"\s+", " ", s).strip()
+            continue
+        if s.startswith("<!--") and s.endswith("-->"):
+            continue
+        if RE_HR_LINE.match(s) or RE_TABLE_SEP.match(s):
+            continue
+        cleaned = _strip_md_inline_decorations(s)
+        if not cleaned:
+            continue
+        if len(cleaned) > max_len:
+            return cleaned[: max_len - 1].rstrip() + "…"
+        return cleaned
+    if code_fallback:
+        if len(code_fallback) > max_len:
+            return code_fallback[: max_len - 1].rstrip() + "…"
+        return code_fallback
+    return ""
+
+
+def parse_md_sections(txt: str, *, allow_h3_fallback: bool = True) -> tuple[list[dict[str, Any]], int]:
+    """Parse Markdown into ## sections (or ### fallback when no ## exists), ignoring fenced code blocks."""
+    lines = txt.splitlines()
+    start_idx = 0
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, min(len(lines), 60)):
+            if lines[idx].strip() in ("---", "..."):
+                start_idx = idx + 1
+                break
+
+    line_kinds: list[str] = ["normal"] * len(lines)
+    h2_hits: list[tuple[int, str]] = []
+    h3_hits: list[tuple[int, str]] = []
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        if not in_fence:
+            fm = RE_FENCE_OPEN.match(line)
+            if fm:
+                marker, rest = fm.group(1), fm.group(2)
+                if marker[0] == "~" or "`" not in rest:
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    line_kinds[idx] = "fence"
+                    continue
+        else:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                in_fence = False
+                line_kinds[idx] = "fence"
+            else:
+                line_kinds[idx] = "code"
+            continue
+
+        m2 = RE_H2_LINE.match(line)
+        if m2:
+            h2_hits.append((idx, m2.group(1).strip()))
+            continue
+        m3 = RE_H3_LINE.match(line)
+        if m3:
+            h3_hits.append((idx, m3.group(1).strip()))
+
+    if h2_hits:
+        chosen, level = h2_hits, 2
+    elif allow_h3_fallback and h3_hits:
+        chosen, level = h3_hits, 3
+    else:
+        return [], 0
+
+    sections: list[dict[str, Any]] = []
+    for pos, (l_start, heading) in enumerate(chosen):
+        l_end = chosen[pos + 1][0] if (pos + 1 < len(chosen)) else len(lines)
+        raw_sec = "\n".join(lines[l_start:l_end]).rstrip()
+        body_pairs = [(lines[j], line_kinds[j]) for j in range(l_start + 1, l_end)]
+        chars = len(raw_sec)
+        sections.append(
+            {
+                "index": pos + 1,
+                "level": level,
+                "heading": heading,
+                "raw_text": raw_sec,
+                "chars": chars,
+                "est_tokens": estimate_tokens(chars),
+                "summary": _extract_section_summary(body_pairs, max_len=110),
+            }
+        )
+    return sections, level
+
+
+def has_exact_cross_doc(target: str, *, project: str = "") -> bool:
+    """Return True if target canonically matches an exact Tier 0-2 Markdown document."""
+    key = target.strip()
+    if not key:
+        return False
+    src_filter = ""
+    if ":" in key:
+        pfx, rest = key.split(":", 1)
+        if pfx in VALID_CROSS_SOURCES and pfx != "all":
+            src_filter = pfx
+            key = rest.strip()
+    if not key:
+        return False
+    _sync_tier0_memos()
+    rows = _query_cross_meta(src_filter, key, project=project, exact_only=True)
+    if rows:
+        return rows[0][1] in MARKDOWN_CROSS_SOURCES
+    if src_filter == "memo":
+        return False
+    sync_index(rebuild=False, quiet=True)
+    rows = _query_cross_meta(src_filter, key, project=project, exact_only=True)
+    return bool(rows and rows[0][1] in MARKDOWN_CROSS_SOURCES)
+
+
 def resolve_cross_doc(
     target: str,
     *,
@@ -999,9 +1279,10 @@ def resolve_cross_doc(
     id_only: bool = False,
     project: str = "",
     exact_only: bool = False,
+    toc: bool = False,
+    section: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Resolve and extract an indexed session or memory/ADR document."""
-    sync_stats = sync_index(rebuild=False, quiet=True)
     src_filter = ""
     key = target.strip()
     if ":" in key:
@@ -1012,10 +1293,22 @@ def resolve_cross_doc(
     if not key:
         return None
 
-    rows = _query_cross_meta(src_filter, key, id_only=id_only, project=project, exact_only=exact_only)
-    if not rows and sync_stats.get("cached_ttl"):
-        sync_index(rebuild=False, quiet=True, force=True)
+    rows: list[tuple[Any, ...]] = []
+    if src_filter == "memo":
+        _sync_tier0_memos()
         rows = _query_cross_meta(src_filter, key, id_only=id_only, project=project, exact_only=exact_only)
+    else:
+        if not src_filter and exact_only:
+            _sync_tier0_memos()
+            rows = _query_cross_meta("", key, id_only=id_only, project=project, exact_only=True)
+            if rows and rows[0][1] != "memo":
+                rows = []
+        if not rows:
+            sync_stats = sync_index(rebuild=False, quiet=True)
+            rows = _query_cross_meta(src_filter, key, id_only=id_only, project=project, exact_only=exact_only)
+            if not rows and sync_stats.get("cached_ttl"):
+                sync_index(rebuild=False, quiet=True, force=True)
+                rows = _query_cross_meta(src_filter, key, id_only=id_only, project=project, exact_only=exact_only)
 
     if not rows:
         return None
@@ -1036,8 +1329,14 @@ def resolve_cross_doc(
     if not p.exists():
         return None
 
+    if (toc or section is not None) and src not in MARKDOWN_CROSS_SOURCES:
+        raise NonMarkdownTargetError(
+            f"--toc / --section only applies to Markdown documents (memo, adr, memory, vault, rollout), not {src} session '{doc_id}'."
+        )
+
+    actual_bytes = int(p.stat().st_size) if p.is_file() else int(raw_size or 0)
     scan_budget = 0 if max_chars <= 0 else max(240_000, max_chars * 2)
-    if src in ("memo", "memory", "adr", "rollout", "vault"):
+    if src in MARKDOWN_CROSS_SOURCES:
         text = p.read_text(encoding="utf-8", errors="replace")
     elif src == "agy":
         _, _, _, text = _extract_agy_doc(p, full_scan=True, budget=scan_budget)
@@ -1046,11 +1345,154 @@ def resolve_cross_doc(
     else:
         _, _, _, text = _extract_pi_or_claude_doc(p, src, full_scan=True, budget=scan_budget)
 
+    ref = f"{src}:{doc_id}"
+    if toc:
+        sections, heading_lvl = parse_md_sections(text, allow_h3_fallback=True)
+        budget_info = _check_shared_mem_budget(p, actual_bytes)
+        lvl_note = f" (H{heading_lvl})" if heading_lvl else ""
+        budget_suffix = f" {budget_info[1]}" if budget_info else ""
+        total_chars = len(text)
+        total_tok = estimate_tokens(total_chars)
+        lines_out = [
+            f"TOC [{ref}] {title}",
+            f"Path: {path_s}",
+            f"Size: {actual_bytes:,d} bytes ({actual_bytes / 1024.0:.1f} KB), {total_chars:,d} chars (~{total_tok:,d} tok) | Sections: {len(sections)}{lvl_note}{budget_suffix}",
+            "",
+        ]
+        if sections:
+            for s in sections:
+                sum_part = f" — {s['summary']}" if s["summary"] else ""
+                lines_out.append(
+                    f"  [#{s['index']}] {s['heading']} ({s['chars']:,d} chars, ~{s['est_tokens']:,d} tok){sum_part}"
+                )
+            lines_out.append("")
+            lines_out.append(f'Tip: xmem read "{ref}#1" or xmem read "{ref}#<keyword>"')
+        else:
+            lines_out.append(f'  (no ## or ### sections found; run \'xmem read "{ref}"\' to read full document)')
+        toc_text = "\n".join(lines_out) + "\n"
+        return {
+            "mode": "toc",
+            "source": src,
+            "id": doc_id,
+            "ref": ref,
+            "project": proj,
+            "title": title,
+            "path": path_s,
+            "raw_bytes": actual_bytes,
+            "total_chars": total_chars,
+            "total_est_tokens": total_tok,
+            "heading_level": heading_lvl,
+            "section_count": len(sections),
+            "budget_bytes": budget_info[0] if budget_info else None,
+            "over_budget": bool(budget_info),
+            "budget_warning": budget_info[1] if budget_info else None,
+            "sections": [
+                {k: s[k] for k in ("index", "level", "heading", "chars", "est_tokens", "summary")}
+                for s in sections
+            ],
+            "output_chars": len(toc_text),
+            "content": toc_text,
+            "xml": toc_text,
+            "md": toc_text,
+        }
+
+    if section is not None:
+        sel = section.strip()
+        sections, _heading_lvl = parse_md_sections(text, allow_h3_fallback=True)
+        if not sections:
+            raise SectionSelectionError(
+                f"Document '{ref}' has no ## or ### sections to select from."
+            )
+        if re.fullmatch(r"[+-]?\d+", sel):
+            idx = int(sel)
+            if idx < 1 or idx > len(sections):
+                preview = "\n".join(f"  [#{s['index']}] {s['heading']}" for s in sections[:15])
+                more = (
+                    f"\n  ... ({len(sections) - 15} more; run 'xmem read \"{ref}\" --toc')"
+                    if len(sections) > 15
+                    else ""
+                )
+                raise SectionSelectionError(
+                    f"Section index {idx} out of range for '{ref}' (valid range: 1..{len(sections)}).\nAvailable sections:\n{preview}{more}"
+                )
+            matched = [sections[idx - 1]]
+        else:
+            kw_low = sel.lower()
+            matched = [s for s in sections if kw_low in s["heading"].lower()]
+            if not matched:
+                preview = "\n".join(f"  [#{s['index']}] {s['heading']}" for s in sections[:25])
+                more = (
+                    f"\n  ... ({len(sections) - 25} more; run 'xmem read \"{ref}\" --toc')"
+                    if len(sections) > 25
+                    else ""
+                )
+                raise SectionSelectionError(
+                    f"No section heading matching '{sel}' in '{ref}' (0/{len(sections)} sections matched).\nAvailable sections:\n{preview}{more}"
+                )
+
+        idx_tag = ",".join(f"#{s['index']}" for s in matched)
+        match_banner = f"matched {len(matched)}/{len(sections)} sections ({idx_tag})"
+        sec_body = "\n\n".join(s["raw_text"] for s in matched)
+        if no_tools:
+            sec_body = "\n".join(l for l in sec_body.splitlines() if not l.startswith("[TOOL:"))
+        if max_chars > 0 and len(sec_body) > max_chars:
+            half = max_chars // 2
+            sec_body = (
+                sec_body[:half]
+                + f"\n\n... [truncated {len(sec_body) - max_chars} middle chars in selected sections; pass --full for lossless reading] ...\n\n"
+                + sec_body[-half:]
+            )
+        safe_xml_body = re.sub(r"</(xmem_doc\s*)>", r"<\/\1>", sec_body, flags=re.IGNORECASE)
+        header = (
+            f'<xmem_doc source="{_xml_attr_cross(src)}" id="{_xml_attr_cross(doc_id)}" '
+            f'project="{_xml_attr_cross(proj)}" path="{_xml_attr_cross(path_s)}" '
+            f'section="{_xml_attr_cross(sel)}" matched="{len(matched)}/{len(sections)}" sections="{idx_tag}">\n'
+            f"<!-- {match_banner} -->\n"
+        )
+        footer = "\n</xmem_doc>\n"
+        md_header = (
+            f"# [{ref}] {title} ({match_banner})\n"
+            f"- project: `{proj or '-'}`\n"
+            f"- path: `{path_s}`\n"
+            f"- selector: `{sel}`\n\n"
+        )
+        return {
+            "mode": "section",
+            "source": src,
+            "id": doc_id,
+            "ref": ref,
+            "project": proj,
+            "title": title,
+            "path": path_s,
+            "raw_bytes": actual_bytes,
+            "section_selector": sel,
+            "matched_sections": len(matched),
+            "total_sections": len(sections),
+            "matched_indices": [s["index"] for s in matched],
+            "output_chars": len(sec_body),
+            "content": sec_body,
+            "xml": header + safe_xml_body + footer,
+            "md": md_header + sec_body + "\n",
+        }
+
     if no_tools:
         text = "\n".join(l for l in text.splitlines() if not l.startswith("[TOOL:"))
     if max_chars > 0 and len(text) > max_chars:
+        trunc_chars = len(text) - max_chars
         half = max_chars // 2
-        text = text[:half] + f"\n\n... [truncated {len(text) - max_chars} middle chars] ...\n\n" + text[-half:]
+        if src in MARKDOWN_CROSS_SOURCES:
+            secs, _ = parse_md_sections(text, allow_h3_fallback=True)
+            if secs:
+                trunc_note = (
+                    f"\n\n... [truncated {trunc_chars} middle chars across {len(secs)} sections; "
+                    f"run 'xmem read {ref} --toc' or 'xmem read \"{ref}#<1..{len(secs)}|keyword>\"' "
+                    f"for lossless section reading] ...\n\n"
+                )
+            else:
+                trunc_note = f"\n\n... [truncated {trunc_chars} middle chars; pass --full for lossless reading] ...\n\n"
+        else:
+            trunc_note = f"\n\n... [truncated {trunc_chars} middle chars] ...\n\n"
+        text = text[:half] + trunc_note + text[-half:]
 
     safe_xml_body = re.sub(r"</(xmem_doc\s*)>", r"<\/\1>", text, flags=re.IGNORECASE)
     header = (
@@ -1065,7 +1507,7 @@ def resolve_cross_doc(
         "project": proj,
         "title": title,
         "path": path_s,
-        "raw_bytes": int(raw_size or 0),
+        "raw_bytes": actual_bytes,
         "output_chars": len(text),
         "content": text,
         "xml": header + safe_xml_body + footer,
@@ -1073,7 +1515,98 @@ def resolve_cross_doc(
     }
 
 
-def _resolve_memo_target(project: str) -> tuple[Path, str]:
+RE_SECRET_PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+RE_SECRET_TOKEN_PREFIX = re.compile(
+    r"(?:"
+    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AIza[0-9A-Za-z\-_]{30,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|glpat-[A-Za-z0-9_-]{20,}"
+    r"|cfut_[A-Za-z0-9_-]{20,}"
+    r")"
+)
+RE_SECRET_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\b")
+RE_SECRET_URL_CRED = re.compile(r"https?://[^/\s:@\"'`]+:([^/\s:@\"'`]{6,})@")
+RE_SECRET_BARK_URL = re.compile(r"https://api\.day\.app/([A-Za-z0-9]{18,})(?=[/?#\s\"'`)\]>,;]|$)")
+RE_SECRET_ASSIGNMENT = re.compile(
+    r"(?:(?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|client[_-]?secret|password|passwd)|(?<![A-Za-z0-9])bearer)\b"
+    r"[ \t]*(?:[:=][ \t]*|[ \t]+)"
+    r'(?:"([A-Za-z0-9_\-./+=$<>~{}]{16,})"'
+    r"|'([A-Za-z0-9_\-./+=$<>~{}]{16,})'"
+    r"|`([A-Za-z0-9_\-./+=$<>~{}]{16,})`"
+    r"|([A-Za-z0-9_\-./+=$<>~{}]{16,}))",
+    re.IGNORECASE,
+)
+
+_SECRET_PLACEHOLDER_SUBSTRS = (
+    "redacted",
+    "your_",
+    "your-",
+    "example",
+    "placeholder",
+    "xxxx",
+    "changeme",
+    "dummy",
+)
+
+
+def _is_placeholder_token(val: str) -> bool:
+    low = val.lower()
+    if any(p in low for p in _SECRET_PLACEHOLDER_SUBSTRS):
+        return True
+    if re.search(r"[xX*]{4,}", val):
+        return True
+    return False
+
+
+def _is_safe_assigned_value(val: str) -> bool:
+    if any(ch in val for ch in ("$", "<", ">", "{", "}")):
+        return True
+    if "_" in val and re.fullmatch(r"[A-Z][A-Z0-9_]+", val):
+        return True
+    if _is_placeholder_token(val):
+        return True
+    if val.startswith(("/", "./", "../", "~/")) or val.lower().startswith("path/to/"):
+        return True
+    if "/" in val and re.search(
+        r"\.(?:md|txt|json|ya?ml|toml|ini|cfg|conf|env|pem|key|crt|pub|sh|py|rs|ts|js|sql|db|sqlite|log|sock|lock)$",
+        val,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.fullmatch(r"[a-z]+(?:[_-][a-z]+)+", val):
+        return True
+    return False
+
+
+def _detect_secret(text: str) -> Optional[str]:
+    """Detect high-confidence raw credentials/secrets; return rule category or None."""
+    if RE_SECRET_PRIVATE_KEY.search(text):
+        return "private-key"
+    for m in RE_SECRET_TOKEN_PREFIX.finditer(text):
+        if not _is_placeholder_token(m.group(0)):
+            return "api-token-prefix"
+    if RE_SECRET_JWT.search(text):
+        return "jwt"
+    for m in RE_SECRET_URL_CRED.finditer(text):
+        pwd = m.group(1)
+        if not any(ch in pwd for ch in ("$", "<", ">", "{", "}")) and not _is_placeholder_token(pwd):
+            return "url-embedded-secret"
+    for m in RE_SECRET_BARK_URL.finditer(text):
+        if not _is_placeholder_token(m.group(1)):
+            return "url-embedded-secret"
+    for m in RE_SECRET_ASSIGNMENT.finditer(text):
+        val = m.group(1) or m.group(2) or m.group(3) or m.group(4) or ""
+        if val and not _is_safe_assigned_value(val):
+            return "secret-assignment"
+    return None
+
+
+def _resolve_memo_target(project: str) -> tuple[Path, str, str]:
     p_raw = (project or "").strip()
     if p_raw:
         if (
@@ -1092,52 +1625,99 @@ def _resolve_memo_target(project: str) -> tuple[Path, str]:
         repo_dir = CODE_ROOT / canon
         proj_file = SHARED_PROJECTS_DIR / f"{canon}.md"
         if repo_dir.is_dir() or proj_file.is_file():
-            SHARED_PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-            if not proj_file.exists():
-                proj_file.write_text(f"# {canon} 项目跨端记忆档案\n\n", encoding="utf-8")
-            return proj_file, canon
-    SHARED_MEMO_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if not SHARED_MEMO_PATH.exists():
-        SHARED_MEMO_PATH.write_text("# 跨端共享确定性记忆库 (MEMO)\n\n", encoding="utf-8")
+            return proj_file, canon, f"# {canon} 项目跨端记忆档案\n\n"
     if p_low in ("", "global", "system", "code", "other"):
         norm_proj = "global"
     elif p_low in ("homelab", "homelab-scripts"):
         norm_proj = "homelab"
     else:
         norm_proj = p_raw
-    return SHARED_MEMO_PATH, norm_proj
+    return SHARED_MEMO_PATH, norm_proj, "# 跨端共享确定性记忆库 (MEMO)\n\n"
 
 
-def cmd_memo_add(title: str, body: str, *, project: str = "", tag: str = "ops") -> int:
+def cmd_memo_add(
+    title: str,
+    body: str,
+    *,
+    project: str = "",
+    tag: str = "ops",
+    allow_secret: bool = False,
+) -> int:
     if not title.strip() or not body.strip():
         print("Error: memo title and body must not be empty.", file=sys.stderr)
         return 2
-    target_path, norm_proj = _resolve_memo_target(project)
+    if not allow_secret:
+        secret_rule = _detect_secret(f"{title}\n{body}")
+        if secret_rule is not None:
+            print(
+                f"Error: Refusing to write memo — detected potential raw credential/secret (category: {secret_rule}). "
+                f"Redact secrets to placeholders (e.g. <REDACTED> or $ENV_VAR) before saving, or pass --allow-secret if intentional.",
+                file=sys.stderr,
+            )
+            return 2
+
+    target_path, norm_proj, default_header = _resolve_memo_target(project)
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     proj_part = f" | project={norm_proj}" if (target_path == SHARED_MEMO_PATH and norm_proj) else ""
-    entry = f"\n## [{now}] [{tag}]{proj_part} {title.strip()}\n\n{body.strip()}\n"
-    with open(target_path, "a", encoding="utf-8") as f:
-        f.write(entry)
-    sync_index(rebuild=False, quiet=True, force=True)
+    entry_block = f"## [{now}] [{tag}]{proj_part} {title.strip()}\n\n{body.strip()}\n"
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: Optional[int] = None
+    if target_path.exists():
+        existing_text = target_path.read_text(encoding="utf-8")
+        try:
+            orig_mode = target_path.stat().st_mode & 0o777
+        except OSError:
+            orig_mode = None
+    else:
+        existing_text = default_header
+
+    base = (existing_text.rstrip("\n") + "\n\n") if existing_text.strip() else ""
+    new_content = base + entry_block
+
+    tmp_path = target_path.parent / f".{target_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(new_content)
+            f.flush()
+            os.fsync(f.fileno())
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp_path, orig_mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    _sync_tier0_memos()
     print(f"Recorded memo into {target_path} and updated FTS5 index.")
+
+    try:
+        st_size = target_path.stat().st_size
+    except OSError:
+        st_size = len(new_content.encode("utf-8"))
+    budget_info = _check_shared_mem_budget(target_path, st_size)
+    if budget_info is not None:
+        print(
+            f"Warning: {target_path} ({st_size / 1024.0:.1f} KB) {budget_info[1]}",
+            file=sys.stderr,
+        )
     return 0
 
 
 def _split_md_h2_sections(txt: str) -> list[tuple[str, str]]:
-    sections: list[tuple[str, list[str]]] = []
-    in_fence = False
-    for line in txt.splitlines():
-        s = line.strip()
-        if s.startswith("```") or s.startswith("~~~"):
-            in_fence = not in_fence
-            if sections:
-                sections[-1][1].append(line)
-            continue
-        if not in_fence and line.startswith("## "):
-            sections.append((line[3:].strip(), []))
-        elif sections:
-            sections[-1][1].append(line)
-    return [(h, " ".join(l.strip() for l in body_lines if l.strip())) for h, body_lines in sections]
+    secs, _ = parse_md_sections(txt, allow_h3_fallback=False)
+    out: list[tuple[str, str]] = []
+    for s in secs:
+        body_lines = s["raw_text"].splitlines()[1:]
+        flat = " ".join(l.strip() for l in body_lines if l.strip())
+        out.append((s["heading"], flat))
+    return out
 
 
 def cmd_memo_list(limit: int = 20, *, project: str = "") -> int:
@@ -1173,9 +1753,12 @@ def cmd_memo_list(limit: int = 20, *, project: str = "") -> int:
     memo_fallbacks: list[tuple[str, str, str]] = []
     for fp in files:
         rel = str(fp.relative_to(SHARED_MEM_DIR))
-        sz_kb = fp.stat().st_size / 1024.0
+        st_size = fp.stat().st_size
+        sz_kb = st_size / 1024.0
         secs = _split_md_h2_sections(fp.read_text(encoding="utf-8", errors="replace"))
-        print(f"  - {rel:28s} ({sz_kb:5.1f} KB, {len(secs):2d} sections)")
+        budget_info = _check_shared_mem_budget(fp, st_size)
+        budget_tag = f" {budget_info[1]}" if budget_info else ""
+        print(f"  - {rel:28s} ({sz_kb:5.1f} KB, {len(secs):2d} sections){budget_tag}")
         for heading, summary in secs:
             m_ts = re.match(r"^\[(\d{4}-\d{2}-\d{2}[^\]]*)\]", heading)
             if m_ts:
